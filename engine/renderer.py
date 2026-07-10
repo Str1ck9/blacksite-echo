@@ -291,57 +291,58 @@ class Renderer:
     ) -> None:
         """Paint a set of columns from a single wall texture into ``self.frame``.
 
-        Fully vectorized: builds an (N, H) row-index array where rows outside
-        each column's [draw_start, draw_end) span are masked, samples the
-        wall texture, applies shading + fog, and writes back to the frame.
+        Per-column loop — numpy handles the vertical axis. This form beats
+        a fully-vectorized (N, H, 3) approach because most columns only
+        span a small fraction of H, keeping allocations tiny.
         """
-        h = self.height
         tex_size = tex_arr.shape[1]
-        n = cols.shape[0]
-        if n == 0:
-            return
+        frame = self.frame
+        fog_color = self.fog_color                     # (3,) float32
+        H = self.height
 
-        # Row index grid: (H,) broadcast against (N, 1) below.
-        rows = np.arange(h, dtype=np.float32)                        # (H,)
+        # A single row-index scratch buffer of size H, reused per column.
+        rows_f = np.arange(H, dtype=np.float32)
 
-        # For each column, the top of the (unclipped) wall slice is
-        # centre - slice_h/2. Texture y at screen row r is:
-        #   (r - top_of_slice) * (tex_size / slice_h)
-        top = centre.astype(np.float32) - slice_h * 0.5              # (N,)
-        step = inv_slice.astype(np.float32)                          # (N,)
+        # Cast bulk arrays once.
+        _cols = cols.astype(np.int64, copy=False)
+        _tx = tex_x.astype(np.int64, copy=False)
+        _sh = slice_h.astype(np.float32, copy=False)
+        _st = inv_slice.astype(np.float32, copy=False)
+        _ct = centre.astype(np.float32, copy=False)
+        _ds = draw_start.astype(np.int32, copy=False)
+        _de = draw_end.astype(np.int32, copy=False)
+        _sh_shade = side_shade.astype(np.float32, copy=False)
+        _fog = fog_factor.astype(np.float32, copy=False)
 
-        # (N, H) texture-y as float
-        ty = (rows[None, :] - top[:, None]) * step[:, None]
-        ty_i = ty.astype(np.int32)
-        np.clip(ty_i, 0, tex_size - 1, out=ty_i)
+        for i in range(_cols.shape[0]):
+            ds = int(_ds[i])
+            de = int(_de[i])
+            if de <= ds:
+                continue
+            col = int(_cols[i])
+            step = float(_st[i])
+            top_of_slice = float(_ct[i]) - float(_sh[i]) * 0.5
 
-        # Gather texel colors: strips[i] = tex_arr[tex_x[i]] has shape (tex_size, 3)
-        strips = tex_arr[tex_x]                                      # (N, tex_size, 3)
+            # Texture-y for the *visible* rows only.
+            ys_f = (rows_f[ds:de] - top_of_slice) * step
+            ys = ys_f.astype(np.int32)
+            np.clip(ys, 0, tex_size - 1, out=ys)
 
-        # Fancy-index over the tex_size axis using ty_i.
-        # Result shape: (N, H, 3)
-        row_idx = np.arange(n)[:, None]
-        colors = strips[row_idx, ty_i].astype(np.float32)
+            strip = tex_arr[int(_tx[i]), ys]           # (n, 3) uint8
 
-        # Apply per-column shading + fog (broadcast over height and channels).
-        shade = side_shade.astype(np.float32)[:, None, None]
-        colors *= shade
+            shade = float(_sh_shade[i])
+            f = float(_fog[i])
 
-        fog = fog_factor.astype(np.float32)[:, None, None]
-        # colors = colors*(1-fog) + fog_color*fog
-        colors = colors * (1.0 - fog) + self.fog_color[None, None, :] * fog
+            if f <= 0.0 and shade == 1.0:
+                frame[col, ds:de] = strip
+                continue
 
-        np.clip(colors, 0, 255, out=colors)
-        colors_u8 = colors.astype(np.uint8)                          # (N, H, 3)
-
-        # Row mask: only rows within [draw_start, draw_end) get written.
-        ds = draw_start.astype(np.int32)[:, None]                    # (N, 1)
-        de = draw_end.astype(np.int32)[:, None]
-        row_arr = np.arange(h, dtype=np.int32)[None, :]              # (1, H)
-        mask = (row_arr >= ds) & (row_arr < de)                       # (N, H) bool
-
-        # Write masked pixels back into the framebuffer.
-        # np.where broadcasts to (N, H, 3).
-        target = self.frame[cols]                                     # (N, H, 3) view-copy
-        np.copyto(target, colors_u8, where=mask[..., None])
-        self.frame[cols] = target
+            # Blend in float32.
+            out = strip.astype(np.float32)
+            if shade != 1.0:
+                out *= shade
+            if f > 0.0:
+                out *= (1.0 - f)
+                out += fog_color * f
+            np.clip(out, 0, 255, out=out)
+            frame[col, ds:de] = out.astype(np.uint8)

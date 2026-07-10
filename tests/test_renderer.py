@@ -1,5 +1,5 @@
 """
-Interactive smoke test for the raycasting engine.
+Interactive smoke test for the raycasting engine with Player controller.
 
 Run:
     source .venv/bin/activate
@@ -10,7 +10,9 @@ Controls:
     W / A / S / D    move
     Mouse            look (horizontal)
     ← / →            turn (keyboard fallback)
-    LSHIFT           crouch
+    LSHIFT           sprint (moves 1.5x speed, drains stamina) OR crouch (50% speed)
+    Q                lean left
+    E                lean right
     Tab              release / grab mouse
     Esc              quit
 """
@@ -32,23 +34,10 @@ if str(ROOT) not in sys.path:
 import pygame
 
 import config
-from engine.camera import Camera
 from engine.renderer import MAP, Renderer
 from engine.sprites import Sprite, default_sprite_set, draw_sprites
 from engine.hud import HUD, HUDState
-
-
-def try_move(cam: Camera, nx: float, ny: float, world_map) -> None:
-    """Very simple axis-separated collision against the grid."""
-    r = float(config.PLAYER_RADIUS)
-    # X axis
-    cell_x = int(nx + math.copysign(r, nx - cam.x))
-    if 0 <= cell_x < len(world_map[0]) and world_map[int(cam.y)][cell_x] == 0:
-        cam.x = nx
-    # Y axis
-    cell_y = int(ny + math.copysign(r, ny - cam.y))
-    if 0 <= cell_y < len(world_map) and world_map[cell_y][int(cam.x)] == 0:
-        cam.y = ny
+from game.player import Player
 
 
 def main(headless: bool = False) -> int:
@@ -62,11 +51,11 @@ def main(headless: bool = False) -> int:
     screen = pygame.display.set_mode(
         (config.SCREEN_WIDTH, config.SCREEN_HEIGHT), flags
     )
-    pygame.display.set_caption(config.TITLE + " — Phase 1B renderer test")
+    pygame.display.set_caption(config.TITLE + " — Phase 2 Player Physics test")
     clock = pygame.time.Clock()
 
     renderer = Renderer(screen)
-    camera = Camera(x=2.5, y=2.5, angle=math.radians(20))
+    player = Player(x=2.5, y=2.5, angle_deg=20)
     sprites = default_sprite_set()
     hud = HUD((config.SCREEN_WIDTH, config.SCREEN_HEIGHT))
     hud_state = HUDState(
@@ -93,6 +82,7 @@ def main(headless: bool = False) -> int:
         dt = clock.tick(config.FPS_CAP) / 1000.0
 
         # ── input ─────────────────────────────────────
+        mouse_rel = None
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
                 running = False
@@ -106,64 +96,50 @@ def main(headless: bool = False) -> int:
                 elif ev.key == pygame.K_r:
                     hud_state.ammo = hud_state.mag_size
             elif ev.type == pygame.MOUSEMOTION and mouse_grabbed:
-                dx, _ = ev.rel
-                camera.apply_mouse(dx)
+                mouse_rel = ev.rel
 
         keys = pygame.key.get_pressed()
 
-        move_x = 0.0
-        move_y = 0.0
-        moving = False
-        if keys[pygame.K_w]:
-            move_x += camera.dir_x
-            move_y += camera.dir_y
-            moving = True
-        if keys[pygame.K_s]:
-            move_x -= camera.dir_x
-            move_y -= camera.dir_y
-            moving = True
-        if keys[pygame.K_a]:
-            move_x += camera.dir_y
-            move_y -= camera.dir_x
-            moving = True
-        if keys[pygame.K_d]:
-            move_x -= camera.dir_y
-            move_y += camera.dir_x
-            moving = True
+        # ── player update ─────────────────────────────
+        player.update(dt, keys, mouse_rel, MAP)
 
-        # normalize + apply speed
-        mag = math.hypot(move_x, move_y)
-        if mag > 1e-4:
-            move_x /= mag
-            move_y /= mag
-            speed = float(config.PLAYER_MOVE_SPEED) * dt
-            try_move(camera, camera.x + move_x * speed, camera.y + move_y * speed, MAP)
+        # ── damage test: press SPACE to take damage ───
+        if keys[pygame.K_SPACE]:
+            player.take_damage(10)
 
-        if keys[pygame.K_LEFT]:
-            camera.turn(-math.radians(float(config.PLAYER_TURN_SPEED)) * dt)
-        if keys[pygame.K_RIGHT]:
-            camera.turn(math.radians(float(config.PLAYER_TURN_SPEED)) * dt)
+        # ── heal test: press H to heal ────────────────
+        if keys[pygame.K_h]:
+            player.heal(10)
 
-        camera.crouching = bool(keys[pygame.K_LSHIFT])
-        camera.update_bob(dt, moving, config.SCREEN_HEIGHT)
-        camera.update_view()
+        # ── sync HUD with player state ────────────────
+        hud_state.health = int(round(player.health))
 
         # ── render ────────────────────────────────────
-        renderer.render(camera, MAP)
+        renderer.render(player.camera, MAP)
         draw_sprites(
             renderer.frame,
             sprites,
-            camera,
+            player.camera,
             renderer.zbuffer,
             horizon_shift=renderer.horizon_shift,
         )
         renderer.present()
 
+        # Determine sprint/crouch indicator
+        state_str = "idle"
+        if player.crouching:
+            state_str = "CROUCH"
+        elif player.sprinting:
+            state_str = "SPRINT"
+
         hud_extra = (
-            f"pos=({camera.x:5.2f},{camera.y:5.2f})  "
-            f"ang={math.degrees(camera.angle):6.1f}°  "
+            f"pos=({player.x:5.2f},{player.y:5.2f})  "
+            f"ang={math.degrees(player.camera.angle):6.1f}°  "
+            f"HP={player.health:3.0f}  "
+            f"ST={player.stamina:3.0f}  "
+            f"{state_str}  "
             f"fps={last_fps:5.1f}  "
-            f"[TAB] toggle mouse  [ESC] quit"
+            f"[SPC] dmg [H] heal [TAB] mouse [ESC] quit"
         )
         hud.draw(screen, hud_state, extra_text=hud_extra)
 
