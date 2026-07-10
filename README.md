@@ -94,4 +94,5 @@ python tools/smoke_renderer.py --headless # 60-frame benchmark
 
 ## License
 
-No license specified yet — all rights reserved by the author.
+Released into the public domain under [The Unlicense](LICENSE) — copy, modify,
+sell, redistribute, or do anything you want with it, no attribution required.
