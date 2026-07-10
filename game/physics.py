@@ -62,26 +62,47 @@ def resolve_movement(
     ny: float,
     radius: float = float(config.PLAYER_RADIUS),
 ) -> tuple[float, float]:
-    """Attempt to move from (px, py) toward (nx, ny) with wall sliding.
+    """Move from (px, py) toward (nx, ny) with wall sliding.
 
-    Returns (final_x, final_y) — the closest valid position after clipping
-    velocity components independently to enable sliding along walls.
+    Resolves collision by trying each axis independently with a binary-search
+    snap — if the target is blocked on an axis we push back to the nearest
+    valid position on that axis.
+    Returns (final_x, final_y) — the closest valid position.
     """
-    # Attempt full move with x-component only.
-    rx = px
-    ry = py
+    rx, ry = px, py
 
-    # X-axis slide
-    if not check_collision(world_map, nx, py, radius):
-        rx = nx
-    else:
-        rx = px  # blocked
+    # --- X axis ---
+    if abs(nx - px) > 1e-9:
+        if not check_collision(world_map, nx, py, radius):
+            rx = nx
+        else:
+            # Binary search from px toward nx to find closest valid x.
+            lo, hi = px, nx
+            for _ in range(12):  # ~1/4096 precision
+                mid = (lo + hi) * 0.5
+                if not check_collision(world_map, mid, py, radius):
+                    lo = mid
+                else:
+                    hi = mid
+                if abs(hi - lo) < 1e-6:
+                    break
+            rx = lo if not check_collision(world_map, lo, py, radius) else px
 
-    # Y-axis slide (check from newly resolved x position)
-    if not check_collision(world_map, rx, ny, radius):
-        ry = ny
-    else:
-        ry = py  # blocked
+    # --- Y axis ---
+    if abs(ny - py) > 1e-9:
+        if not check_collision(world_map, rx, ny, radius):
+            ry = ny
+        else:
+            lo, hi = py, ny
+            for _ in range(12):
+                mid = (lo + hi) * 0.5
+                if not check_collision(world_map, rx, mid, radius):
+                    lo = mid
+                else:
+                    hi = mid
+                if abs(hi - lo) < 1e-6:
+                    break
+            ry = lo if not check_collision(world_map, rx, lo, radius) else py
 
     return (rx, ry)
 
