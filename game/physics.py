@@ -32,16 +32,22 @@ def check_collision(
     max_y = int(math.ceil(y + r))
 
     map_h = len(world_map)
-    if map_h == 0:
-        return False
+    if map_h == 0 or not world_map[0]:
+        return True
     map_w = len(world_map[0])
+
+    # The map boundary is solid even when the authored grid leaves an open
+    # exterior.  This keeps physics consistent with the renderer's out-of-
+    # bounds wall treatment.
+    if x - r < 0.0 or y - r < 0.0 or x + r > map_w or y + r > map_h:
+        return True
 
     for cy in range(min_y, max_y + 1):
         if cy < 0 or cy >= map_h:
-            continue
+            return True
         for cx in range(min_x, max_x + 1):
             if cx < 0 or cx >= map_w:
-                continue
+                return True
             if world_map[cy][cx] == 0:
                 continue
             # AABB check: distance from circle centre to closest point on cell

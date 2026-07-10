@@ -121,6 +121,13 @@ _GENERATORS = {
     2: _metal,
     3: _tech,
     4: _concrete,
+    # Authored level materials without dedicated generators use explicit
+    # material aliases instead of becoming invisible collision walls.
+    5: _metal,
+    6: _concrete,
+    7: _tech,
+    8: _metal,
+    99: _metal,
 }
 
 
@@ -130,11 +137,21 @@ _CACHE: dict[int, np.ndarray] = {}
 def get_texture(wall_type: int) -> np.ndarray:
     """Return an (S, S, 3) uint8 array for the given wall type.
 
-    Unknown wall types fall back to type 1.
+    Prefers a hand-authored PNG from ``assets/textures/`` and falls back to a
+    procedural generator (unknown types fall back to type 1) so the renderer
+    always has a texture even with no assets on disk.
     """
     if wall_type not in _CACHE:
-        gen = _GENERATORS.get(wall_type, _brick)
-        _CACHE[wall_type] = gen()
+        arr = None
+        try:
+            from engine import assets  # local import: avoids pygame at import time
+            arr = assets.wall_texture(wall_type)
+        except Exception:
+            arr = None
+        if arr is None:
+            gen = _GENERATORS.get(wall_type, _brick)
+            arr = gen()
+        _CACHE[wall_type] = arr
     return _CACHE[wall_type]
 
 

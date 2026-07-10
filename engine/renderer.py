@@ -219,7 +219,10 @@ class Renderer:
         self.zbuffer[:] = perp
 
         # Slice heights.
-        slice_h = (float(config.WALL_HEIGHT) / perp) * (h / 2.0)
+        # Texture resolution and physical wall height are different concepts.
+        # Using WALL_HEIGHT here made a 64-texel texture become a 64-unit wall
+        # and filled the view with nearby surfaces.
+        slice_h = (float(config.WALL_WORLD_HEIGHT) / perp) * (h / 2.0)
         slice_h_i = slice_h.astype(np.int32)
 
         # Draw start/end pixels for each column, clipped to screen.
@@ -258,9 +261,12 @@ class Renderer:
         inv_slice = tex_size / np.maximum(slice_h, 1e-3)
 
         # Group columns by wall type to sample from the correct texture with
-        # a single vectorized pass per type. Small number of types (≤4).
+        # a single vectorized pass per type. get_texture() provides a safe
+        # fallback for authored materials without bespoke textures.
         centre_arr = np.full(w, centre, dtype=np.int32)
-        for wtype, tex_arr in self._textures.items():
+        visible_types = np.unique(wall_type[wall_type > 0])
+        for wtype in visible_types:
+            tex_arr = texmod.get_texture(int(wtype))
             cols = np.where(wall_type == wtype)[0]
             if cols.size == 0:
                 continue

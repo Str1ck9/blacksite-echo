@@ -1,10 +1,13 @@
 """
-Interactive smoke test for the raycasting engine with Player controller.
+Interactive smoke harness for the raycasting engine with Player controller.
+
+This is a manual/visual harness, NOT an automated test — it lives in tools/ so
+the unittest/pytest collectors don't try to treat it as a test module.
 
 Run:
     source .venv/bin/activate
-    python tests/test_renderer.py            # normal windowed run
-    python tests/test_renderer.py --headless # 60-frame benchmark, no window
+    python tools/smoke_renderer.py            # normal windowed run
+    python tools/smoke_renderer.py --headless # 60-frame benchmark, no window
 
 Controls:
     W / A / S / D    move
@@ -12,7 +15,7 @@ Controls:
     ← / →            turn (keyboard fallback)
     LSHIFT           sprint (moves 1.5x speed, drains stamina) OR crouch (50% speed)
     Q                lean left
-    E                lean right
+    C                lean right
     Tab              release / grab mouse
     Esc              quit
 """

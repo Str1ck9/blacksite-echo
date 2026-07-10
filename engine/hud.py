@@ -129,7 +129,7 @@ class HUD:
         screen.blit(label, (x0, y0 + bar_h + 4))
 
     def _draw_ammo(self, screen: pygame.Surface, state: HUDState) -> None:
-        text = f"{state.ammo:02d} / {state.reserve:03d}"
+        text = "MELEE" if state.mag_size <= 0 else f"{state.ammo:02d} / {state.reserve:03d}"
         surf = self.font_lg.render(text, True, COL_AMMO)
         x = self.width - surf.get_width() - 24
         y = self.height - surf.get_height() - 24

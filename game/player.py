@@ -39,7 +39,7 @@ class Player:
     SPRINT_SPEED_MULT: float = 1.5
     MOVE_SPEED: float = float(config.PLAYER_MOVE_SPEED)
     LEAN_OFFSET: float = 0.3                                         # grid cells
-    IFRAMES_DURATION: float = 0.5                                    # seconds of invulnerability after hit
+    IFRAMES_DURATION: float = float(config.PLAYER_IFRAMES)           # seconds of invulnerability after hit
 
     def __init__(
         self,
@@ -73,6 +73,7 @@ class Player:
 
         # ── weapons / inventory ─────────────────────────────
         self._weapons: dict[str, Any] = {}          # weapon_id -> weapon_data
+        self._inventory: list[str] = []              # item_id list (keycards, keys, etc.)
 
     # ── properties ─────────────────────────────────────────
 
@@ -118,14 +119,17 @@ class Player:
 
     # ── health interface ───────────────────────────────────
 
-    def take_damage(self, amount: float) -> None:
-        """Apply *amount* damage if not in iframes."""
+    def take_damage(self, amount: float) -> float:
+        """Apply damage and return the amount actually received."""
         if self._iframes_remaining > 0:
-            return
+            return 0.0
         if not self.is_alive:
-            return
+            return 0.0
+        amount = max(0.0, float(amount))
+        before = self._health
         self._health = max(0.0, self._health - amount)
         self._iframes_remaining = self.IFRAMES_DURATION
+        return before - self._health
 
     def heal(self, amount: float) -> None:
         """Restore health, capped at max_health."""
@@ -140,6 +144,22 @@ class Player:
 
     def has_weapon(self, weapon_id: str) -> bool:
         return weapon_id in self._weapons
+
+    # ── inventory interface ────────────────────────────────
+
+    def add_item(self, item_id: str) -> None:
+        """Add an item (e.g. keycard_red) to the player's inventory."""
+        if item_id not in self._inventory:
+            self._inventory.append(item_id)
+
+    def has_item(self, item_id: str) -> bool:
+        """Return True if the player has the named item."""
+        return item_id in self._inventory
+
+    def remove_item(self, item_id: str) -> None:
+        """Remove an item from inventory (e.g. consumed on use)."""
+        if item_id in self._inventory:
+            self._inventory.remove(item_id)
 
     # ── per-frame update ───────────────────────────────────
 
@@ -200,15 +220,19 @@ class Player:
             move_y /= mag
 
         # ── crouching ──────────────────────────────────────
-        self._crouching = bool(keys_pressed[pygame.K_LSHIFT])
+        # Crouch and sprint are separate actions.  Using LSHIFT for both
+        # made the sprint branch unreachable.
+        self._crouching = bool(keys_pressed[pygame.K_LCTRL])
         self.camera.crouching = self._crouching
 
         # ── sprinting ─────────────────────────────────────
-        # Sprint requires: forward movement + holding shift + stamina > 0
-        forward_only = move_x != 0.0 or move_y != 0.0
+        # Sprint requires: holding forward (W) + holding shift + stamina > 0.
+        # Gating on forward specifically stops backpedal/strafe sprinting.
+        moving_forward = bool(keys_pressed[pygame.K_w])
         want_sprint = (
             bool(keys_pressed[pygame.K_LSHIFT]) and
-            forward_only and
+            moving_forward and
+            self._moving and
             self._stamina > 0 and
             not self._crouching
         )
@@ -236,6 +260,7 @@ class Player:
 
         # ── collision-resolved movement ────────────────────
         if self._moving:
+            old_x, old_y = self.camera.x, self.camera.y
             nx = self.camera.x + move_x * speed
             ny = self.camera.y + move_y * speed
             resolved_x, resolved_y = resolve_movement(
@@ -248,18 +273,15 @@ class Player:
             )
             self.camera.x = resolved_x
             self.camera.y = resolved_y
-            # If we actually moved, set moving flag (still true)
+            # Only bob when the collision solver actually moved the player.
             self._moving = (
-                abs(resolved_x - self.camera.x) > 1e-6 or
-                abs(resolved_y - self.camera.y) > 1e-6
+                abs(resolved_x - old_x) > 1e-6 or
+                abs(resolved_y - old_y) > 1e-6
             )
-            # Recompute with resolved position
-            self.camera.x = resolved_x
-            self.camera.y = resolved_y
 
         # ── leaning ────────────────────────────────────────
         self._leaning_left = bool(keys_pressed[pygame.K_q])
-        self._leaning_right = bool(keys_pressed[pygame.K_e])
+        self._leaning_right = bool(keys_pressed[pygame.K_c])
 
         target_lean = 0.0
         if self._leaning_left:

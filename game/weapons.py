@@ -34,6 +34,8 @@ class HitResult:
     cell_x: int             # map cell x of the entity / wall hit
     cell_y: int             # map cell y of the entity / wall hit
     entity_id: int | None   # entity ID of NPC hit, or None if wall / miss
+    wall_x: float | None = None
+    wall_y: float | None = None
 
 
 # ─── Weapon Definitions ───────────────────────────────────────
@@ -55,6 +57,7 @@ WEAPON_DEFS: list[dict[str, Any]] = [
         "reload_time": 0.0,
         "pellets": 1,
         "auto": False,
+        "melee": True,
     },
     # 1 — Pistol
     {
@@ -173,9 +176,18 @@ class WeaponState:
     # Special melee "magazine" counts as infinite
     INFINITE_AMMO: int = 9999
 
-    def __init__(self, starting_weapon: int = 1) -> None:
+    def __init__(
+        self,
+        starting_weapon: int = 1,
+        unlocked_slots: set[int] | None = None,
+    ) -> None:
         # Clamp to valid range
         self._current: int = max(0, min(starting_weapon, len(WEAPON_DEFS) - 1))
+        self._unlocked: set[int] = (
+            set(range(len(WEAPON_DEFS))) if unlocked_slots is None
+            else {i for i in unlocked_slots if 0 <= i < len(WEAPON_DEFS)}
+        )
+        self._unlocked.add(self._current)
 
         # Ammo in magazine per weapon (indexed 0-3)
         self._mag: list[int] = []
@@ -206,6 +218,7 @@ class WeaponState:
         # Accumulated camera pitch bump (recoil)
         self._pitch_bump: float = 0.0
         self._pitch_decay: float = 0.0       # tracks smoothing
+        self._last_fire_accepted: bool = False
 
     # ── properties ──────────────────────────────────────────
 
@@ -245,6 +258,29 @@ class WeaponState:
     @property
     def firing(self) -> bool:
         return self._firing
+
+    @property
+    def last_fire_accepted(self) -> bool:
+        return self._last_fire_accepted
+
+    @property
+    def unlocked_slots(self) -> set[int]:
+        return set(self._unlocked)
+
+    def is_unlocked(self, slot: int) -> bool:
+        return slot in self._unlocked
+
+    def unlock_weapon(self, slot: int) -> bool:
+        if slot < 0 or slot >= len(WEAPON_DEFS):
+            return False
+        was_locked = slot not in self._unlocked
+        self._unlocked.add(slot)
+        return was_locked
+
+    def set_unlocked_slots(self, slots: set[int]) -> None:
+        valid = {i for i in slots if 0 <= i < len(WEAPON_DEFS)}
+        valid.add(self._current)
+        self._unlocked = valid
 
     def mag_ammo_for_slot(self, slot: int) -> int:
         return self._mag[slot]
@@ -297,6 +333,7 @@ class WeaponState:
             List of HitResult, one per pellet. Empty list if cannot fire.
         """
         w = self.current_weapon
+        self._last_fire_accepted = False
 
         # Can't fire while reloading, switching, or on cooldown
         if self._reloading or self._switch_timer > 0 or self._cooldown > 0:
@@ -314,6 +351,7 @@ class WeaponState:
 
         # Set cooldown
         self._cooldown = w["fire_rate"]
+        self._last_fire_accepted = True
 
         # Determine how many pellets to fire
         pellets = w["pellets"]
@@ -337,41 +375,57 @@ class WeaponState:
             hit = raycast_hit(world_map, cam_x, cam_y, end_x, end_y)
 
             if hit is None:
-                # Nothing hit
-                continue
+                # An open ray can still hit an entity.  Treat the end of the
+                # weapon range as the obstruction distance for entity tests.
+                hit_distance = max_range
+                hit_x, hit_y = end_x, end_y
+                cell_x, cell_y = int(end_x), int(end_y)
+            else:
+                hit_distance = hit["distance"]
+                hit_x = hit["x"]
+                hit_y = hit["y"]
+                cell_x = hit["cell_x"]
+                cell_y = hit["cell_y"]
 
-            hit_distance = hit["distance"]
-            hit_x = hit["x"]
-            hit_y = hit["y"]
-            cell_x = hit["cell_x"]
-            cell_y = hit["cell_y"]
-
-            # If we have enemies, check if any are within range of this
-            # wall hit — entity-level check below.
+            # If we have enemies, check whether the shot intersects one before
+            # the wall.  The entity impact becomes the gameplay hit point;
+            # the wall impact is retained only for effects/debugging.
             entity_id: int | None = None
+            impact_x, impact_y = hit_x, hit_y
+            impact_distance = hit_distance
             if enemies is not None and hit_distance > 0:
-                entity_id = self._check_entity_hit(
+                entity_hit = self._check_entity_hit(
                     enemies, cam_x, cam_y, fire_angle, hit_distance, cell_x, cell_y,
                 )
+                if entity_hit is not None:
+                    entity_id = int(entity_hit["entity_id"])
+                    impact_x = float(entity_hit["x"])
+                    impact_y = float(entity_hit["y"])
+                    impact_distance = float(entity_hit["distance"])
+                    cell_x = int(entity_hit["cell_x"])
+                    cell_y = int(entity_hit["cell_y"])
 
-            # Roll hit location and apply damage
-            location = _roll_location(hit_distance)
+            # Ranged shots roll a distance-weighted hit location; a melee swing
+            # always connects with the body (no headshot lottery on a wrench).
+            location = "body" if w.get("melee") else _roll_location(impact_distance)
             base_damage = w["damage"]
             damage = _apply_locational_damage(base_damage, location)
 
             results.append(HitResult(
-                distance=hit_distance,
+                distance=impact_distance,
                 damage=damage,
                 location=location,
-                hit_x=hit_x,
-                hit_y=hit_y,
+                hit_x=impact_x,
+                hit_y=impact_y,
                 cell_x=cell_x,
                 cell_y=cell_y,
                 entity_id=entity_id,
+                wall_x=hit_x,
+                wall_y=hit_y,
             ))
 
         # Apply recoil
-        if results:
+        if self._last_fire_accepted:
             self._apply_recoil(w)
 
         return results
@@ -394,25 +448,18 @@ class WeaponState:
         wall_distance: float,
         cell_x: int,
         cell_y: int,
-    ) -> int | None:
-        """Check if an entity was hit, returning its entity_id or None.
-
-        For a simple implementation, checks if any enemy occupies the same
-        cell as the wall hit. A more sophisticated version could do entity-
-        level AABB checks.
-        """
+    ) -> dict[str, float | int] | None:
+        """Return the closest entity intersected by the shot ray."""
         # Direction vector of the shot
         dir_x = math.cos(fire_angle)
         dir_y = math.sin(fire_angle)
 
+        closest: dict[str, float | int] | None = None
+        closest_t = float("inf")
         for enemy in enemies:
             e_id = enemy.get("entity_id") or id(enemy)
             e_x = enemy.get("x", 0.0)
             e_y = enemy.get("y", 0.0)
-
-            # Quick cell check — if the enemy is in the same cell
-            if int(e_x) == cell_x and int(e_y) == cell_y:
-                return e_id
 
             # More precise: check if the ray passes near the entity
             # Vector from camera to entity
@@ -431,10 +478,18 @@ class WeaponState:
             dy = e_y - proj_y
             dist_to_ray = math.hypot(dx, dy)
             # Entity radius ~0.3 (same as player)
-            if dist_to_ray < 0.4:
-                return e_id
+            if dist_to_ray < 0.4 and t < closest_t:
+                closest_t = t
+                closest = {
+                    "entity_id": int(e_id),
+                    "x": float(e_x),
+                    "y": float(e_y),
+                    "distance": float(t),
+                    "cell_x": int(e_x),
+                    "cell_y": int(e_y),
+                }
 
-        return None
+        return closest
 
     def _apply_recoil(self, weapon: dict[str, Any]) -> None:
         """Add vertical camera pitch bump."""
@@ -509,6 +564,8 @@ class WeaponState:
         if index < 0 or index >= len(WEAPON_DEFS):
             return False
         if index == self._current:
+            return False
+        if index not in self._unlocked:
             return False
         if self._switch_timer > 0:
             return False

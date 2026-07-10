@@ -13,6 +13,7 @@ TITLE = "BLACKSITE: ECHO"
 # ── Renderer ─────────────────────────────────────────────
 RENDER_DISTANCE = 32          # grid cells
 WALL_HEIGHT = 64              # texels (texture height in pixels)
+WALL_WORLD_HEIGHT = 1.0       # physical wall height in grid-world units
 FOV = 60                      # degrees
 NUM_RAYS = SCREEN_WIDTH       # one ray per column
 
@@ -30,6 +31,7 @@ PLAYER_RADIUS = 0.3           # collision radius in grid cells
 PLAYER_HEIGHT_STAND = 1.0     # standing height
 PLAYER_HEIGHT_CROUCH = 0.5    # crouching height
 PLAYER_MAX_HEALTH = 100
+PLAYER_IFRAMES = 0.15         # seconds of invulnerability after a hit (anti-stunlock)
 PLAYER_STAMINA = 100
 PLAYER_STAMINA_DRAIN = 30     # per second while sprinting
 PLAYER_STAMINA_REGEN = 15     # per second while not sprinting
@@ -126,18 +128,19 @@ KEY_LEFT = "a"
 KEY_RIGHT = "d"
 KEY_TURN_LEFT = "left"
 KEY_TURN_RIGHT = "right"
-KEY_CROUCH = "lshift"
+KEY_CROUCH = "lctrl"
 KEY_SPRINT = "lshift"
 KEY_INTERACT = "e"
 KEY_LEAN_LEFT = "q"
-KEY_LEAN_RIGHT = "e"
+KEY_LEAN_RIGHT = "c"
 KEY_WEAPON_1 = "1"
 KEY_WEAPON_2 = "2"
 KEY_WEAPON_3 = "3"
 KEY_WEAPON_4 = "4"
 KEY_RELOAD = "r"
 KEY_PAUSE = "escape"
-KEY_MAP = "tab"
+KEY_MAP = "m"                 # toggle minimap
+KEY_MOUSE_RELEASE = "tab"     # release/grab the mouse (was conflicting with KEY_MAP)
 
 # ── Audio ────────────────────────────────────────────────
 MASTER_VOLUME = 0.8

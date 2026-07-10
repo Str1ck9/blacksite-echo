@@ -28,6 +28,7 @@ class Camera:
     bob_amp: float = float(config.HEAD_BOB_AMPLITUDE)
     bob_freq: float = float(config.HEAD_BOB_FREQ)
     pitch_offset: float = 0.0                   # pixels added to horizon line
+    recoil_offset: float = 0.0                  # pixels added by weapon recoil
     crouching: bool = False
 
     # Mouse-look
@@ -52,15 +53,10 @@ class Camera:
         # PLAYER_TURN_SPEED is deg/sec at sens=1, but for mouse we treat
         # dx directly with the sensitivity multiplier (deg per pixel).
         self.angle += math.radians(dx * self.mouse_sens)
-        # normalize
-        two_pi = math.tau
-        if self.angle > math.pi:
-            self.angle -= two_pi
-        elif self.angle < -math.pi:
-            self.angle += two_pi
+        self.angle = (self.angle + math.pi) % math.tau - math.pi
 
     def turn(self, radians: float) -> None:
-        self.angle += radians
+        self.angle = (self.angle + radians + math.pi) % math.tau - math.pi
 
     # ── head bob / crouch ────────────────────────────────
     def update_bob(self, dt: float, moving: bool, screen_h: int) -> None:
@@ -78,7 +74,7 @@ class Camera:
             crouch_delta = config.PLAYER_HEIGHT_STAND - config.PLAYER_HEIGHT_CROUCH
             crouch_offset = -crouch_delta * (screen_h * 0.25)
 
-        self.pitch_offset = bob * screen_h + crouch_offset
+        self.pitch_offset = bob * screen_h + crouch_offset + self.recoil_offset
 
     # ── view vectors ─────────────────────────────────────
     def update_view(self) -> None:
