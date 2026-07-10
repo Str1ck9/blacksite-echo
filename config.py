@@ -1,0 +1,146 @@
+"""
+BLACKSITE: ECHO — Configuration Constants
+All tunable values live here. No magic numbers in game code.
+"""
+
+# ── Display ──────────────────────────────────────────────
+SCREEN_WIDTH = 1024
+SCREEN_HEIGHT = 768
+FPS_CAP = 60
+FULLSCREEN = False
+TITLE = "BLACKSITE: ECHO"
+
+# ── Renderer ─────────────────────────────────────────────
+RENDER_DISTANCE = 32          # grid cells
+WALL_HEIGHT = 64              # texels (texture height in pixels)
+FOV = 60                      # degrees
+NUM_RAYS = SCREEN_WIDTH       # one ray per column
+
+# ── Fog & Lighting ───────────────────────────────────────
+FOG_COLOR = (10, 15, 30)      # dark blue-gray
+FOG_START = 8                 # grid cells where fog begins
+FOG_FULL = 24                 # grid cells where fog is opaque
+AMBIENT_LIGHT = 0.3           # base light level
+
+# ── Player ──────────────────────────────────────────────
+PLAYER_MOVE_SPEED = 3.0       # grid cells per second
+PLAYER_TURN_SPEED = 120       # degrees per second (mouse)
+PLAYER_MOUSE_SENS = 0.2       # mouse sensitivity multiplier
+PLAYER_RADIUS = 0.3           # collision radius in grid cells
+PLAYER_HEIGHT_STAND = 1.0     # standing height
+PLAYER_HEIGHT_CROUCH = 0.5    # crouching height
+PLAYER_MAX_HEALTH = 100
+PLAYER_STAMINA = 100
+PLAYER_STAMINA_DRAIN = 30     # per second while sprinting
+PLAYER_STAMINA_REGEN = 15     # per second while not sprinting
+HEAD_BOB_AMPLITUDE = 0.02
+HEAD_BOB_FREQ = 8.0
+
+# ── Weapons ──────────────────────────────────────────────
+WEAPON_SLOTS = 4
+
+# Weapon 1: Wrench (melee)
+WRENCH_DAMAGE = 25
+WRENCH_RANGE = 1.2            # grid cells
+WRENCH_SWING_TIME = 0.5       # seconds between swings
+WRENCH_NOISE = 0              # silent
+
+# Weapon 2: Pistol
+PISTOL_DAMAGE = 20
+PISTOL_MAG_SIZE = 15
+PISTOL_MAX_AMMO = 60
+PISTOL_FIRE_RATE = 0.25       # seconds between shots
+PISTOL_RELOAD_TIME = 1.5
+PISTOL_SPREAD = 0.02          # degrees
+PISTOL_RECOIL = 0.5           # vertical kick
+PISTOL_NOISE = 40             # grid cells alert radius
+
+# Weapon 3: Shotgun
+SHOTGUN_DAMAGE = 8            # per pellet
+SHOTGUN_PELLETS = 8
+SHOTGUN_MAG_SIZE = 6
+SHOTGUN_MAX_AMMO = 24
+SHOTGUN_FIRE_RATE = 1.0
+SHOTGUN_RELOAD_TIME = 0.6     # per shell
+SHOTGUN_SPREAD = 3.0
+SHOTGUN_RECOIL = 2.0
+SHOTGUN_NOISE = 60
+
+# Weapon 4: SMG
+SMG_DAMAGE = 10
+SMG_MAG_SIZE = 30
+SMG_MAX_AMMO = 120
+SMG_FIRE_RATE = 0.08
+SMG_RELOAD_TIME = 2.0
+SMG_SPREAD = 1.5
+SMG_RECOIL = 0.3
+SMG_NOISE = 35
+SMG_SUPPRESSED_NOISE = 5      # with suppressor
+
+# Damage multipliers
+DMG_HEADSHOT = 3.0
+DMG_BODY = 1.0
+DMG_LIMB = 0.5
+
+# ── Enemies ──────────────────────────────────────────────
+# Drone
+DRONE_HEALTH = 40
+DRONE_MOVE_SPEED = 2.0
+DRONE_ATTACK_DAMAGE = 8
+DRONE_ATTACK_RANGE = 1.5
+DRONE_PATROL_SPEED = 1.0
+DRONE_ALERT_RADIUS = 10       # sight range
+DRONE_HEARING_RANGE = 20
+
+# Security Guard
+GUARD_HEALTH = 80
+GUARD_MOVE_SPEED = 1.5
+GUARD_PATROL_SPEED = 0.8
+GUARD_ALERT_RADIUS = 12
+GUARD_HEARING_RANGE = 30
+GUARD_ATTACK_DAMAGE = 15
+GUARD_FIRE_RATE = 1.0
+GUARD_ACCURACY = 0.6          # chance to hit (0-1)
+
+# Heavy
+HEAVY_HEALTH = 150
+HEAVY_MOVE_SPEED = 1.0
+HEAVY_CHARGE_SPEED = 4.0
+HEAVY_ALERT_RADIUS = 8
+HEAVY_HEARING_RANGE = 25
+HEAVY_ATTACK_DAMAGE = 30
+HEAVY_CHARGE_COOLDOWN = 4.0
+
+# ── AI ───────────────────────────────────────────────────
+AI_SEARCH_TIME = 5.0           # seconds before giving up search
+AI_ALERT_FADE = 3.0            # seconds alert lasts without stimulus
+
+# ── Interaction ──────────────────────────────────────────
+INTERACT_RANGE = 1.5           # grid cells
+TERMINAL_TEXT_SPEED = 0.03     # seconds per character
+
+# ── Keys ─────────────────────────────────────────────────
+KEY_FORWARD = "w"
+KEY_BACK = "s"
+KEY_LEFT = "a"
+KEY_RIGHT = "d"
+KEY_TURN_LEFT = "left"
+KEY_TURN_RIGHT = "right"
+KEY_CROUCH = "lshift"
+KEY_SPRINT = "lshift"
+KEY_INTERACT = "e"
+KEY_LEAN_LEFT = "q"
+KEY_LEAN_RIGHT = "e"
+KEY_WEAPON_1 = "1"
+KEY_WEAPON_2 = "2"
+KEY_WEAPON_3 = "3"
+KEY_WEAPON_4 = "4"
+KEY_RELOAD = "r"
+KEY_PAUSE = "escape"
+KEY_MAP = "tab"
+
+# ── Audio ────────────────────────────────────────────────
+MASTER_VOLUME = 0.8
+SFX_VOLUME = 0.8
+MUSIC_VOLUME = 0.5
+MAX_SOUND_DISTANCE = 30       # grid cells, sounds beyond this are silent

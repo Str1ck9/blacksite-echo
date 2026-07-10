@@ -1,0 +1,29 @@
+# macOS
+.DS_Store
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Build outputs
+dist/
+build/
+*.egg-info/
+*.spec
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Game saves
+*.sav
+
+# PyInstaller
+*.app/
