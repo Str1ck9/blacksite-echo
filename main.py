@@ -628,6 +628,8 @@ class Game:
         self.shake_magnitude: float = 0.0
         self.muzzle_flash_time: float = 0.0
         self.damage_flash_time: float = 0.0
+        self.hit_indicator_time: float = 0.0     # directional "you were hit" marker
+        self.hit_indicator_angle: float = 0.0    # radians, relative to view (0=ahead)
         self.death_fade: float = 0.0
         self.transition_alpha: float = 0.0
         self.transition_target: float = 0.0
@@ -1209,6 +1211,8 @@ class Game:
             self.muzzle_flash_time = max(0.0, self.muzzle_flash_time - dt)
         if self.damage_flash_time > 0:
             self.damage_flash_time = max(0.0, self.damage_flash_time - dt)
+        if self.hit_indicator_time > 0:
+            self.hit_indicator_time = max(0.0, self.hit_indicator_time - dt)
         if self.hud_message_time > 0:
             self.hud_message_time = max(0.0, self.hud_message_time - dt)
         self.particles.update(dt)
@@ -1261,6 +1265,13 @@ class Game:
                     self.damage_flash_time = 0.35
                     self._add_shake(0.2, 5.0)
                     self._sfx("hurt")
+                    # Point the player at whoever hit them.
+                    if "x" in evt and "y" in evt:
+                        to_src = math.atan2(evt["y"] - self.player.y,
+                                            evt["x"] - self.player.x)
+                        rel = to_src - self.player.camera.angle
+                        self.hit_indicator_angle = (rel + math.pi) % math.tau - math.pi
+                        self.hit_indicator_time = 1.2
 
         # Interactables
         self.interactables.update_all(dt, self.world_map)
@@ -1444,6 +1455,10 @@ class Game:
         if self.damage_flash_time > 0:
             self._draw_damage_flash()
 
+        # Directional "hit from" marker
+        if self.hit_indicator_time > 0:
+            self._draw_hit_indicator()
+
         # Particles (screen-space)
         self.particles.draw(self.screen)
 
@@ -1563,6 +1578,38 @@ class Game:
             a = int(alpha * (1 - i / edge_w))
             pygame.draw.rect(overlay, (200, 30, 30, a), (i, 0, 1, h))
             pygame.draw.rect(overlay, (200, 30, 30, a), (w - i - 1, 0, 1, h))
+        self.screen.blit(overlay, (0, 0))
+
+    def _draw_hit_indicator(self) -> None:
+        """Red wedge around the crosshair pointing toward the last attacker.
+
+        The marker orbits the screen centre: straight up = ahead, sides = left/
+        right, straight down = directly behind you. Turn toward it to find the
+        threat you can't yet see.
+        """
+        cx = config.SCREEN_WIDTH // 2
+        cy = config.SCREEN_HEIGHT // 2
+        rel = self.hit_indicator_angle
+        radius = min(config.SCREEN_WIDTH, config.SCREEN_HEIGHT) * 0.32
+        # rel=0 -> up; +right; +/-pi -> down.
+        ox = math.sin(rel)
+        oy = -math.cos(rel)
+        px = cx + ox * radius
+        py = cy + oy * radius
+        alpha = int(220 * min(1.0, self.hit_indicator_time / 1.2))
+
+        # An arrowhead pointing outward from centre.
+        size = 34.0
+        tx, ty = ox, oy                 # outward
+        nx, ny = -oy, ox                # perpendicular
+        tip = (px + tx * size, py + ty * size)
+        left = (px - tx * size * 0.4 + nx * size * 0.7,
+                py - ty * size * 0.4 + ny * size * 0.7)
+        right = (px - tx * size * 0.4 - nx * size * 0.7,
+                 py - ty * size * 0.4 - ny * size * 0.7)
+        overlay = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
+        pygame.draw.polygon(overlay, (230, 40, 40, alpha), [tip, left, right])
+        pygame.draw.polygon(overlay, (255, 160, 160, alpha), [tip, left, right], 2)
         self.screen.blit(overlay, (0, 0))
 
     def _draw_world_dim(self) -> None:

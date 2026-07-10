@@ -44,6 +44,7 @@ class Sprite:
     tex_name: str | None = None        # asset sprite name; None -> solid color
     anim_speed: float = 6.0            # frames/sec for multi-frame sheets
     grounded: bool = True              # rest base on floor line vs. eye level
+    fog_cap: float = 1.0               # max fog blend (enemies stay visible in fog)
 
 
 def draw_sprites(
@@ -128,6 +129,9 @@ def draw_sprites(
         rows = np.arange(draw_start_y, draw_end_y)
 
         f = max(0.0, min(1.0, (depth - fog_start) / max(fog_full - fog_start, 1e-3)))
+        # Enemies/threats must never fully dissolve into the fog: an enemy that
+        # can shoot you should always be at least faintly visible.
+        f = min(f, sprite.fog_cap)
 
         tex = _resolve_texture(sprite, anim_time)
         if tex is None:

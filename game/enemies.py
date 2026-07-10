@@ -408,18 +408,22 @@ class Enemy:
 
     def to_sprite(self, view_x: float, view_y: float, view_angle: float) -> Sprite:
         """Create a Sprite for rendering this enemy."""
+        # Cap fog on enemies so a hostile that can engage you never fades to
+        # invisibility inside the level's short fog distance.
         if self.etype == EnemyType.DRONE:
             # Drones hover as small orbs at roughly torso height.
             return Sprite(
                 kind=self.sprite_kind, x=self.x, y=self.y,
                 scale=0.5, v_offset=0.4, grounded=False,
                 tex_name=f"enemy_{self.sprite_kind}", anim_speed=8.0,
+                fog_cap=0.35,
             )
         scale = 1.15 if self.etype == EnemyType.HEAVY else 0.9
         return Sprite(
             kind=self.sprite_kind, x=self.x, y=self.y,
             scale=scale, grounded=True,
             tex_name=f"enemy_{self.sprite_kind}", anim_speed=6.0,
+            fog_cap=0.35,
         )
 
 
@@ -489,18 +493,15 @@ class EnemyManager:
             events = enemy.update(dt, world_map, player_x, player_y, self._noises)
 
             for evt in events:
-                if evt == "fired":
+                if evt in ("fired", "drone_charge", "heavy_melee"):
                     dmg = enemy.get_damage_to_player(player_x, player_y)
                     if dmg > 0:
-                        damage_events.append({"damage": dmg, "source": "guard"})
-                elif evt == "drone_charge":
-                    dmg = enemy.get_damage_to_player(player_x, player_y)
-                    if dmg > 0:
-                        damage_events.append({"damage": dmg, "source": "drone"})
-                elif evt == "heavy_melee":
-                    dmg = enemy.get_damage_to_player(player_x, player_y)
-                    if dmg > 0:
-                        damage_events.append({"damage": dmg, "source": "heavy"})
+                        damage_events.append({
+                            "damage": dmg,
+                            "source": enemy.sprite_kind,
+                            "x": enemy.x,
+                            "y": enemy.y,
+                        })
                 elif evt == "roared":
                     # Alert all enemies in range
                     self.add_noise(enemy.x, enemy.y, float(config.HEAVY_HEARING_RANGE))
