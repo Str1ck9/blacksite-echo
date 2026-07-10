@@ -55,7 +55,7 @@ def main(headless: bool = False) -> int:
     clock = pygame.time.Clock()
 
     renderer = Renderer(screen)
-    player = Player(x=2.5, y=2.5, angle_deg=20)
+    player = Player(x=3.5, y=3.5, angle_deg=20)
     sprites = default_sprite_set()
     hud = HUD((config.SCREEN_WIDTH, config.SCREEN_HEIGHT))
     hud_state = HUDState(

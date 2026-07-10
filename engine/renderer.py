@@ -132,10 +132,12 @@ class Renderer:
         map_w, map_h = wmap.shape
 
         # Deltas: distance the ray travels for one full step in x / y.
-        # Safe against division by zero using np.inf where component is 0.
-        eps = 1e-30
-        ddx = np.where(np.abs(rdx) < eps, np.float32(1e30), np.abs(1.0 / rdx))
-        ddy = np.where(np.abs(rdy) < eps, np.float32(1e30), np.abs(1.0 / rdy))
+        # Safe against division by zero: replace tiny denominators before divide.
+        eps = 1e-20
+        safe_rdx = np.where(np.abs(rdx) < eps, np.float32(eps), rdx)
+        safe_rdy = np.where(np.abs(rdy) < eps, np.float32(eps), rdy)
+        ddx = np.abs(1.0 / safe_rdx)
+        ddy = np.abs(1.0 / safe_rdy)
 
         # Current map cell indices.
         mx = np.floor(px).astype(np.int32)
