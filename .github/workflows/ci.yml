@@ -22,7 +22,6 @@ jobs:
     env:
       SDL_VIDEODRIVER: dummy
       SDL_AUDIODRIVER: dummy
-      BLACKSITE_DATA_DIR: ${{ runner.temp }}/data
     steps:
       - uses: actions/checkout@v4
 
@@ -33,6 +32,9 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
+
+      - name: Isolate game data dir
+        run: echo "BLACKSITE_DATA_DIR=$RUNNER_TEMP/data" >> "$GITHUB_ENV"
 
       - name: Install dependencies
         run: |
