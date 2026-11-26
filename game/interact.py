@@ -17,7 +17,7 @@ import enum
 import math
 from dataclasses import dataclass, field
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Callable
 
 import config
 from game.physics import check_collision, raycast_hit
@@ -50,6 +50,8 @@ class TerminalPage:
     lines: list[str] = field(default_factory=list)
     choices: dict[str, str] = field(default_factory=dict)
     # choices: {"1": "Description of choice 1", "2": "..."}
+    correct_choice: str | None = None
+    # When set, only this choice key is accepted; None accepts any choice.
 
 
 @dataclass
@@ -122,6 +124,19 @@ class TerminalScreen:
         if key in page.choices:
             return page.choices[key]
         return None
+
+    def choice_is_correct(self, key: str) -> bool:
+        """True if *key* satisfies the current page's puzzle (or it has none)."""
+        page = self.current_page
+        if page is None or page.correct_choice is None:
+            return True
+        return key == page.correct_choice
+
+    @property
+    def requires_choice(self) -> bool:
+        """True when the current page has choices and SPACE/ENTER must not skip them."""
+        page = self.current_page
+        return page is not None and bool(page.choices)
 
     @property
     def current_page(self) -> TerminalPage | None:
@@ -221,6 +236,9 @@ class Door(Interactable):
     state: DoorState = DoorState.CLOSED
     required_keycard: str | None = None    # e.g. "keycard_blue"
     linked_terminal: Terminal | None = None  # terminal that unlocks this door
+    # Optional extra unlock predicate (e.g. "all fragments collected").
+    unlock_condition: Callable[[], bool] | None = None
+    locked_message: str = "DOOR LOCKED — requires access"
     auto_close_delay: float = 5.0
     _opened_elapsed: float = 0.0
     closed_cell_value: int = 99
@@ -256,7 +274,12 @@ class Door(Interactable):
                 self._opened_elapsed = 0.0
                 self._update_map(world_map, remove=True)
                 return "DOOR UNLOCKED — Terminal override"
-            return "DOOR LOCKED — requires access"
+            if self.unlock_condition is not None and self.unlock_condition():
+                self.state = DoorState.OPEN
+                self._opened_elapsed = 0.0
+                self._update_map(world_map, remove=True)
+                return "DOOR UNLOCKED"
+            return self.locked_message
 
         if self.state == DoorState.OPEN:
             if self._occupied_by([(player.x, player.y)]):
@@ -335,9 +358,7 @@ class Keycard(Interactable):
         self._type = InteractableType.KEYCARD
 
     def get_interact_prompt(self) -> str:
-        if self.collected:
-            return ""
-        return f"[E] Pick up {self.color.upper()} Keycard"
+        return ""  # auto-collected on contact
 
     def interact(self, player: Any) -> str | None:
         """Pick up the keycard and add to player inventory.
@@ -362,9 +383,7 @@ class WeaponPickup(Interactable):
         self._type = InteractableType.WEAPON_PICKUP
 
     def get_interact_prompt(self) -> str:
-        if self.collected:
-            return ""
-        return f"[E] Pick up {self.weapon_id.upper()}"
+        return ""  # auto-collected on contact
 
     def interact(self, player: Any) -> str | None:
         if self.collected:
@@ -384,7 +403,7 @@ class AmmoPickup(Interactable):
         self._type = InteractableType.AMMO_PICKUP
 
     def get_interact_prompt(self) -> str:
-        return "" if self.collected else "[E] Pick up Ammo"
+        return ""  # auto-collected on contact
 
     def interact(self, player: Any) -> str | None:
         """No-op: the caller applies the ammo, then sets ``collected`` itself."""
@@ -400,6 +419,24 @@ class SecurityCamera:
     range: float = 12.0
     fov_deg: float = 70.0
     disabled: bool = False
+    detection: float = 0.0              # 0..1; alarm is raised at 1.0
+    detect_time_crouched: float = 1.5   # seconds of continuous sight to alarm
+    detect_time_standing: float = 0.8
+    decay_time: float = 1.0             # seconds to fully decay when unseen
+
+    def update(self, dt: float, player: Any, world_map: list[list[int]]) -> bool:
+        """Advance the detection ramp. Returns True when fully detected."""
+        if self.disabled:
+            self.detection = 0.0
+            return False
+        dt = max(0.0, dt)
+        if self.detects(player, world_map):
+            crouched = bool(getattr(player, "crouching", False))
+            total = self.detect_time_crouched if crouched else self.detect_time_standing
+            self.detection = min(1.0, self.detection + dt / max(total, 1e-6))
+        else:
+            self.detection = max(0.0, self.detection - dt / max(self.decay_time, 1e-6))
+        return self.detection >= 1.0
 
     def detects(self, player: Any, world_map: list[list[int]]) -> bool:
         if self.disabled:
@@ -440,6 +477,8 @@ class HealthStation(Interactable):
         """Heal the player. Returns a message for the HUD."""
         if self.used:
             return "HEALTH STATION — empty"
+        if player.health >= player.max_health:
+            return "HEALTH FULL"
         player.heal(self.heal_amount)
         self.used = True
         return "HEALTH STATION — fully restored"
@@ -608,7 +647,8 @@ class InteractableManager:
         range_sq = interact_range * interact_range
 
         for obj in self.objects:
-            if isinstance(obj, (Keycard, WeaponPickup, AmmoPickup)) and obj.collected:
+            # Floor pickups are auto-collected on contact; never prompt for them.
+            if isinstance(obj, (Keycard, WeaponPickup, AmmoPickup)):
                 continue
 
             # For other interactables, check range + facing
@@ -692,18 +732,18 @@ class InteractableManager:
             if terminal.term_screen.is_open:
                 terminal.term_screen.update(dt)
 
-    def collect_items(self, player: Any) -> list[Interactable]:
-        """Auto-collect keycards when the player overlaps them."""
-        collected: list[Interactable] = []
+    def pickups_in_range(self, player: Any, radius: float = 0.6) -> list[Interactable]:
+        """Uncollected floor pickups (keycards, weapons, ammo) within *radius* cells."""
+        found: list[Interactable] = []
+        r2 = radius * radius
         for obj in self.objects:
-            if not isinstance(obj, Keycard) or obj.collected:
+            if not isinstance(obj, (Keycard, WeaponPickup, AmmoPickup)) or obj.collected:
                 continue
             dx = obj.x - player.x
             dy = obj.y - player.y
-            if dx * dx + dy * dy <= 1.0:
-                obj.interact(player)
-                collected.append(obj)
-        return collected
+            if dx * dx + dy * dy <= r2:
+                found.append(obj)
+        return found
 
     def close_all_terminals(self) -> None:
         """Close any open terminal screens."""
@@ -734,6 +774,19 @@ class InteractableManager:
 
     def camera_detects(self, player: Any, world_map: list[list[int]]) -> bool:
         return any(camera.detects(player, world_map) for camera in self._cameras)
+
+    def update_cameras(self, dt: float, player: Any, world_map: list[list[int]]) -> bool:
+        """Tick every camera's detection ramp; True if any reached full detection."""
+        alarmed = False
+        for camera in self._cameras:
+            if camera.update(dt, player, world_map):
+                alarmed = True
+        return alarmed
+
+    @property
+    def camera_detection(self) -> float:
+        """Highest current detection level (0..1) across all cameras."""
+        return max((c.detection for c in self._cameras), default=0.0)
 
     def is_any_terminal_open(self) -> bool:
         """Check if any terminal screen is currently being displayed."""
@@ -824,6 +877,7 @@ def make_power_routing_terminal() -> Terminal:
                     "2": "Security Doors — Unlock blast doors",
                     "3": "Elevator — Activate lift power",
                 },
+                correct_choice="2",
             ),
             TerminalPage(
                 lines=[

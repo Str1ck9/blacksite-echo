@@ -139,6 +139,7 @@ class Enemy:
         player_x: float,
         player_y: float,
         noises: list[NoiseEvent],
+        player_crouching: bool = False,
     ) -> list[str]:
         """Tick this enemy. Returns list of events: ["fired", "charged", "roared", "died", "dropped_ammo", "dropped_health"]."""
         if self.state == AIState.DEAD:
@@ -165,12 +166,18 @@ class Enemy:
             self._flinch_timer -= dt
 
         # Check stimuli
-        can_see = self.check_los(world_map, player_x, player_y)
         dist_to_player = math.hypot(self.x - player_x, self.y - player_y)
+        can_see = (
+            self.in_view_cone(player_x, player_y)
+            and self.check_los(world_map, player_x, player_y)
+        )
+        sight_radius = self.alert_radius * (
+            float(config.AI_CROUCH_SIGHT_MULT) if player_crouching else 1.0
+        )
         heard_noise = self._check_noises(noises)
 
         # State transitions
-        self._update_state(dist_to_player, can_see, heard_noise)
+        self._update_state(dist_to_player, can_see, heard_noise, sight_radius)
 
         # Act
         if self.state == AIState.PATROL:
@@ -224,6 +231,20 @@ class Enemy:
         target_dist = math.hypot(target_x - self.x, target_y - self.y)
         return hit_dist >= target_dist - 0.1
 
+    def in_view_cone(self, target_x: float, target_y: float) -> bool:
+        """True if the target is inside this enemy's vision cone.
+
+        Enemies already engaged (CHASE/ATTACK/ALERT/SEARCH) see 360 degrees;
+        PATROL/IDLE enemies only see within AI_VISION_CONE_DEG of `angle`.
+        """
+        if self.state in (AIState.CHASE, AIState.ATTACK, AIState.ALERT, AIState.SEARCH):
+            return True
+        dx, dy = target_x - self.x, target_y - self.y
+        if abs(dx) < 1e-9 and abs(dy) < 1e-9:
+            return True
+        diff = (math.atan2(dy, dx) - self.angle + math.pi) % math.tau - math.pi
+        return abs(diff) <= math.radians(float(config.AI_VISION_CONE_DEG)) * 0.5
+
     def hear(self, noise: NoiseEvent) -> float | None:
         """React to a noise. Returns distance to noise or None if too far."""
         dist = math.hypot(noise.x - self.x, noise.y - self.y)
@@ -249,12 +270,15 @@ class Enemy:
         dist: float,
         can_see: bool,
         heard_noise: tuple[float, float] | None,
+        sight_radius: float | None = None,
     ) -> None:
         """Evaluate/set AI state based on current inputs."""
         can_react = self._flinch_timer <= 0
+        if sight_radius is None:
+            sight_radius = self.alert_radius
 
         # Can see player in range
-        if can_see and dist <= self.alert_radius:
+        if can_see and dist <= sight_radius:
             if dist <= self.attack_range and self._attack_cooldown <= 0:
                 self.state = AIState.ATTACK
             else:
@@ -326,6 +350,7 @@ class Enemy:
 
         dx = math.cos(angle) * speed * dt
         dy = math.sin(angle) * speed * dt
+        self.angle = angle  # keep facing in sync with movement (vision cone)
 
         self.x, self.y = resolve_movement(
             world_map, self.x, self.y,
@@ -492,6 +517,7 @@ class EnemyManager:
         world_map: Sequence[Sequence[int]],
         player_x: float,
         player_y: float,
+        player_crouching: bool = False,
     ) -> list[dict]:
         """Update all enemies. Returns list of damage events: [{"damage": float, "source": str}]."""
         # Swap noise buffers
@@ -506,7 +532,9 @@ class EnemyManager:
                     enemy.death_timer -= dt
                 continue
 
-            events = enemy.update(dt, world_map, player_x, player_y, self._noises)
+            events = enemy.update(
+                dt, world_map, player_x, player_y, self._noises, player_crouching,
+            )
 
             for evt in events:
                 if evt in ("fired", "drone_charge", "heavy_melee"):

@@ -21,7 +21,8 @@ import pygame
 
 import config
 from engine.camera import Camera
-from game.physics import resolve_movement
+from game.bindings import resolve_key
+from game.physics import check_collision, resolve_movement
 
 
 class Player:
@@ -52,6 +53,23 @@ class Player:
             y=y,
             angle=math.radians(angle_deg),
         )
+        # Base (un-leaned) position: used for movement, collision and all
+        # gameplay queries.  camera.x/y = base + lean offset (render only).
+        self._base_x: float = float(x)
+        self._base_y: float = float(y)
+        self._lean_applied: float = 0.0             # lean offset actually applied (post-collision)
+
+        # Key bindings resolved once from config (fall back to defaults).
+        self._k_forward = resolve_key(config.KEY_FORWARD, pygame.K_w)
+        self._k_back = resolve_key(config.KEY_BACK, pygame.K_s)
+        self._k_left = resolve_key(config.KEY_LEFT, pygame.K_a)
+        self._k_right = resolve_key(config.KEY_RIGHT, pygame.K_d)
+        self._k_turn_left = resolve_key(config.KEY_TURN_LEFT, pygame.K_LEFT)
+        self._k_turn_right = resolve_key(config.KEY_TURN_RIGHT, pygame.K_RIGHT)
+        self._k_crouch = resolve_key(config.KEY_CROUCH, pygame.K_LCTRL)
+        self._k_sprint = resolve_key(config.KEY_SPRINT, pygame.K_LSHIFT)
+        self._k_lean_left = resolve_key(config.KEY_LEAN_LEFT, pygame.K_q)
+        self._k_lean_right = resolve_key(config.KEY_LEAN_RIGHT, pygame.K_c)
 
         # ── health ──────────────────────────────────────────
         self._health: float = float(config.PLAYER_MAX_HEALTH)
@@ -103,19 +121,28 @@ class Player:
 
     @property
     def x(self) -> float:
-        return self.camera.x
+        """Base (un-leaned) x position."""
+        return self._base_x
 
     @property
     def y(self) -> float:
-        return self.camera.y
+        """Base (un-leaned) y position."""
+        return self._base_y
 
     @x.setter
     def x(self, value: float) -> None:
-        self.camera.x = value
+        self._base_x = float(value)
+        self.camera.x = self._base_x
 
     @y.setter
     def y(self, value: float) -> None:
-        self.camera.y = value
+        self._base_y = float(value)
+        self.camera.y = self._base_y
+
+    @property
+    def lean_offset(self) -> float:
+        """Signed lean offset (grid cells) currently applied to the camera."""
+        return self._lean_applied
 
     # ── health interface ───────────────────────────────────
 
@@ -181,6 +208,15 @@ class Player:
         if not self.is_alive:
             return
 
+        # ── external teleport detection ────────────────────
+        # Code that writes camera.x/y directly (e.g. save-load) moves the camera
+        # off base+lean; adopt that as the new base so we don't snap back.
+        exp_x = self._base_x - self.camera.dir_y * self._lean_applied
+        exp_y = self._base_y + self.camera.dir_x * self._lean_applied
+        if abs(self.camera.x - exp_x) > 1e-6 or abs(self.camera.y - exp_y) > 1e-6:
+            self._base_x = self.camera.x + self.camera.dir_y * self._lean_applied
+            self._base_y = self.camera.y - self.camera.dir_x * self._lean_applied
+
         # ── iframes decay ──────────────────────────────────
         if self._iframes_remaining > 0:
             self._iframes_remaining = max(0.0, self._iframes_remaining - dt)
@@ -191,25 +227,25 @@ class Player:
             self.camera.apply_mouse(dx)
 
         # ── keyboard turning (fallback) ────────────────────
-        if keys_pressed[pygame.K_LEFT]:
+        if keys_pressed[self._k_turn_left]:
             self.camera.turn(-math.radians(float(config.PLAYER_TURN_SPEED)) * dt)
-        if keys_pressed[pygame.K_RIGHT]:
+        if keys_pressed[self._k_turn_right]:
             self.camera.turn(math.radians(float(config.PLAYER_TURN_SPEED)) * dt)
 
         # ── move direction ─────────────────────────────────
         move_x = 0.0
         move_y = 0.0
 
-        if keys_pressed[pygame.K_w]:
+        if keys_pressed[self._k_forward]:
             move_x += self.camera.dir_x
             move_y += self.camera.dir_y
-        if keys_pressed[pygame.K_s]:
+        if keys_pressed[self._k_back]:
             move_x -= self.camera.dir_x
             move_y -= self.camera.dir_y
-        if keys_pressed[pygame.K_a]:
+        if keys_pressed[self._k_left]:
             move_x += self.camera.dir_y
             move_y -= self.camera.dir_x
-        if keys_pressed[pygame.K_d]:
+        if keys_pressed[self._k_right]:
             move_x -= self.camera.dir_y
             move_y += self.camera.dir_x
 
@@ -222,15 +258,15 @@ class Player:
         # ── crouching ──────────────────────────────────────
         # Crouch and sprint are separate actions.  Using LSHIFT for both
         # made the sprint branch unreachable.
-        self._crouching = bool(keys_pressed[pygame.K_LCTRL])
+        self._crouching = bool(keys_pressed[self._k_crouch])
         self.camera.crouching = self._crouching
 
         # ── sprinting ─────────────────────────────────────
         # Sprint requires: holding forward (W) + holding shift + stamina > 0.
         # Gating on forward specifically stops backpedal/strafe sprinting.
-        moving_forward = bool(keys_pressed[pygame.K_w])
+        moving_forward = bool(keys_pressed[self._k_forward])
         want_sprint = (
-            bool(keys_pressed[pygame.K_LSHIFT]) and
+            bool(keys_pressed[self._k_sprint]) and
             moving_forward and
             self._moving and
             self._stamina > 0 and
@@ -260,19 +296,19 @@ class Player:
 
         # ── collision-resolved movement ────────────────────
         if self._moving:
-            old_x, old_y = self.camera.x, self.camera.y
-            nx = self.camera.x + move_x * speed
-            ny = self.camera.y + move_y * speed
+            old_x, old_y = self._base_x, self._base_y
+            nx = self._base_x + move_x * speed
+            ny = self._base_y + move_y * speed
             resolved_x, resolved_y = resolve_movement(
                 world_map,
-                self.camera.x,
-                self.camera.y,
+                self._base_x,
+                self._base_y,
                 nx,
                 ny,
                 float(config.PLAYER_RADIUS),
             )
-            self.camera.x = resolved_x
-            self.camera.y = resolved_y
+            self._base_x = resolved_x
+            self._base_y = resolved_y
             # Only bob when the collision solver actually moved the player.
             self._moving = (
                 abs(resolved_x - old_x) > 1e-6 or
@@ -280,8 +316,8 @@ class Player:
             )
 
         # ── leaning ────────────────────────────────────────
-        self._leaning_left = bool(keys_pressed[pygame.K_q])
-        self._leaning_right = bool(keys_pressed[pygame.K_c])
+        self._leaning_left = bool(keys_pressed[self._k_lean_left])
+        self._leaning_right = bool(keys_pressed[self._k_lean_right])
 
         target_lean = 0.0
         if self._leaning_left:
@@ -292,10 +328,26 @@ class Player:
         lean_speed = 10.0  # transitions per second
         self._lean_value += (target_lean - self._lean_value) * min(1.0, lean_speed * dt)
 
-        # Apply lean as visual offset to camera (renderer doesn't use this yet,
-        # but store it for future use — not on Camera since it's visual-only,
-        # no collision adjustment)
-        # We store lean_value for the HUD/renderer to read if desired.
+        # Apply lean as a camera offset along the unit vector perpendicular
+        # to the view direction (positive = right).  Only the camera is
+        # shifted; base position (movement/collision/AI) is untouched.  If the
+        # leaned position would clip a wall, back the offset off toward zero.
+        # NOTE: dir_x/dir_y reflect the angle at the last update_view().
+        perp_x, perp_y = -self.camera.dir_y, self.camera.dir_x
+        applied = 0.0
+        for frac in (1.0, 0.75, 0.5, 0.25):
+            cand = self._lean_value * frac
+            if abs(cand) < 1e-4 or not check_collision(
+                world_map,
+                self._base_x + perp_x * cand,
+                self._base_y + perp_y * cand,
+                float(config.PLAYER_RADIUS),
+            ):
+                applied = cand
+                break
+        self._lean_applied = applied
+        self.camera.x = self._base_x + perp_x * applied
+        self.camera.y = self._base_y + perp_y * applied
 
         # ── head bob / crouch ──────────────────────────────
         self.camera.update_bob(dt, self._moving, config.SCREEN_HEIGHT)

@@ -133,7 +133,8 @@ class GameplayContractTests(unittest.TestCase):
         restored = main.build_interactables(level, restored_world)
         restored.apply_state(state, restored_world)
         self.assertEqual(restored.get_door("security").state, main.DoorState.OPEN)
-        self.assertEqual(restored_world[23][8], 0)
+        door = restored.get_door("security")
+        self.assertEqual(restored_world[int(door.y)][int(door.x)], 0)
 
 
 if __name__ == "__main__":

@@ -51,6 +51,7 @@ WRENCH_NOISE = 0              # silent
 PISTOL_DAMAGE = 20
 PISTOL_MAG_SIZE = 15
 PISTOL_MAX_AMMO = 60
+PISTOL_PICKUP_RESERVE = 15    # reserve granted on first unlock (plus a full mag)
 PISTOL_FIRE_RATE = 0.25       # seconds between shots
 PISTOL_RELOAD_TIME = 1.5
 PISTOL_SPREAD = 0.02          # degrees
@@ -62,6 +63,7 @@ SHOTGUN_DAMAGE = 8            # per pellet
 SHOTGUN_PELLETS = 8
 SHOTGUN_MAG_SIZE = 6
 SHOTGUN_MAX_AMMO = 24
+SHOTGUN_PICKUP_RESERVE = 6
 SHOTGUN_FIRE_RATE = 1.0
 SHOTGUN_RELOAD_TIME = 0.6     # per shell
 SHOTGUN_SPREAD = 3.0
@@ -72,6 +74,7 @@ SHOTGUN_NOISE = 60
 SMG_DAMAGE = 10
 SMG_MAG_SIZE = 30
 SMG_MAX_AMMO = 120
+SMG_PICKUP_RESERVE = 30
 SMG_FIRE_RATE = 0.08
 SMG_RELOAD_TIME = 2.0
 SMG_SPREAD = 1.5
@@ -116,6 +119,8 @@ HEAVY_CHARGE_COOLDOWN = 4.0
 # ── AI ───────────────────────────────────────────────────
 AI_SEARCH_TIME = 5.0           # seconds before giving up search
 AI_ALERT_FADE = 3.0            # seconds alert lasts without stimulus
+AI_VISION_CONE_DEG = 120       # patrolling/idle enemies only see within this cone
+AI_CROUCH_SIGHT_MULT = 0.6     # detection radius multiplier while player crouches
 
 # ── Interaction ──────────────────────────────────────────
 INTERACT_RANGE = 1.5           # grid cells

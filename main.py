@@ -71,20 +71,10 @@ from level.map import LevelEntity, LevelTrigger, MapData, load_map  # noqa: E402
 
 # ── Input binding resolution ───────────────────────────────
 
-# SDL key names differ from the short labels used in config.py.
-_KEY_ALIASES = {
-    "lctrl": "left ctrl", "rctrl": "right ctrl",
-    "lshift": "left shift", "rshift": "right shift",
-    "lalt": "left alt", "ralt": "right alt",
-}
+from game.bindings import resolve_key as _resolve_key  # noqa: E402
 
-
-def _resolve_key(name: str, default: int) -> int:
-    """Map a config key label (e.g. 'escape', 'lctrl') to a pygame keycode."""
-    try:
-        return pygame.key.key_code(_KEY_ALIASES.get(name.lower(), name.lower()))
-    except (ValueError, TypeError, AttributeError):
-        return default
+SELF_DESTRUCT_SECONDS = 300.0
+FRAGMENTS_REQUIRED = 3
 
 
 # ── Game State Machine ─────────────────────────────────────
@@ -401,10 +391,6 @@ def build_interactables(
         for door in doors:
             if math.hypot(terminal.x - door.x, terminal.y - door.y) <= 2.5:
                 door.linked_terminal = terminal
-        if terminal.script == "terminal_comms_3":
-            blast = mgr.get_door("blast_door")
-            if blast is not None:
-                blast.linked_terminal = terminal
     return mgr
 
 
@@ -525,8 +511,8 @@ def apply_save(
     loaded_y = finite(p.get("y"), player.y)
     if world_map is not None and check_collision(world_map, loaded_x, loaded_y, config.PLAYER_RADIUS):
         loaded_x, loaded_y = player.x, player.y
-    player.camera.x = loaded_x
-    player.camera.y = loaded_y
+    player.x = loaded_x
+    player.y = loaded_y
     player.camera.angle = finite(p.get("angle"), player.camera.angle)
     player._health = max(0.0, min(player.max_health, finite(p.get("health"), player.health)))
     player._stamina = max(0.0, min(player.STAMINA_MAX, finite(p.get("stamina"), player.stamina)))
@@ -706,6 +692,21 @@ class Game:
         }
         self.game_time: float = 0.0
 
+        # Story state: comms fragments and the self-destruct countdown.
+        self.comms_fragments: set[str] = set()
+        self.self_destruct_remaining: float | None = None
+        self._beep_second: int | None = None
+        self.camera_alert_active: bool = False
+        self.game_over_title: str = "MISSION FAILED"
+        self.game_over_options: list[str] = []
+        self.game_over_index: int = 0
+        self._terminal_scripts: dict[str, Any] = {
+            "terminal_camera_control": self._script_camera_control,
+            "terminal_comms_1": lambda: self._script_comms_fragment("comms_1"),
+            "terminal_comms_2": lambda: self._script_comms_fragment("comms_2"),
+            "terminal_comms_3": lambda: self._script_comms_fragment("comms_3"),
+        }
+
         # Mouse capture
         self.mouse_grabbed = False
 
@@ -714,6 +715,10 @@ class Game:
         self.k_map = _resolve_key(config.KEY_MAP, pygame.K_m)
         self.k_reload = _resolve_key(config.KEY_RELOAD, pygame.K_r)
         self.k_interact = _resolve_key(config.KEY_INTERACT, pygame.K_e)
+        self.k_weapons = [
+            _resolve_key(getattr(config, f"KEY_WEAPON_{i}", str(i)), getattr(pygame, f"K_{i}"))
+            for i in range(1, 5)
+        ]
         self.k_mouse_release = _resolve_key(
             getattr(config, "KEY_MOUSE_RELEASE", "tab"), pygame.K_TAB)
 
@@ -787,11 +792,19 @@ class Game:
             "elapsed": 0.0,
         }
         self.game_time = 0.0
+        self.comms_fragments = set()
+        self.self_destruct_remaining = None
+        self._beep_second = None
+        self.camera_alert_active = False
+        self._wire_blast_door()
         if self.renderer is not None:
             self.renderer.fog_color = np.array(self.level.fog_color, dtype=np.float32)
             self.renderer.fog_full = float(self.level.fog_distance)
         if self.audio is not None:
-            self.audio.play_ambient(self.level.ambient_track or "ambient_hum")
+            try:
+                self.audio.play_ambient(self.level.ambient_track or "ambient_hum")
+            except pygame.error as e:
+                print(f"[Audio] ambient failed: {e}")
         self.objective_text = "OBJECTIVE: Locate the extraction point"
         self.state = GameState.CUTSCENE
         self.cutscene_lines = [
@@ -807,6 +820,15 @@ class Game:
         ]
         self.cutscene_time = 0.0
         self._grab_mouse(False)
+
+    def _wire_blast_door(self) -> None:
+        """The blast door opens only once every comms fragment is collected."""
+        door = self.interactables.get_door("blast_door") if self.interactables else None
+        if door is not None:
+            door.unlock_condition = lambda: len(self.comms_fragments) >= FRAGMENTS_REQUIRED
+            door.locked_message = (
+                f"DOOR LOCKED — fragments {len(self.comms_fragments)}/{FRAGMENTS_REQUIRED}"
+            )
 
     def _continue_game(self) -> None:
         save = load_save()
@@ -835,6 +857,21 @@ class Game:
         except (TypeError, ValueError):
             self.game_time = 0.0
         self.stats["start_time"] = time.time() - self.game_time
+        frags = self.stats.get("comms_fragments", [])
+        self.comms_fragments = (
+            {str(f) for f in frags} if isinstance(frags, list) else set()
+        )
+        remaining = self.stats.get("self_destruct_remaining")
+        try:
+            self.self_destruct_remaining = (
+                max(0.0, float(remaining)) if remaining is not None else None
+            )
+        except (TypeError, ValueError):
+            self.self_destruct_remaining = None
+        if self.self_destruct_remaining is not None and self.self_destruct_remaining <= 0:
+            self.self_destruct_remaining = 1.0  # never load into an instant death
+        self._beep_second = None
+        self._wire_blast_door()
         self._grab_mouse(True)
 
     def _clear_session(self) -> None:
@@ -859,6 +896,8 @@ class Game:
                 self.interactables and self.level):
             return
         self.stats["elapsed"] = self.game_time
+        self.stats["comms_fragments"] = sorted(self.comms_fragments)
+        self.stats["self_destruct_remaining"] = self.self_destruct_remaining
         save_game(
             self.player, self.weapons, self.enemies, self.interactables,
             self.triggers_fired, self.stats, self.level.name,
@@ -944,15 +983,17 @@ class Game:
             elif k == self.k_reload and self.weapons:
                 if self.weapons.reload():
                     self._sfx("reload")
-            elif pygame.K_1 <= k <= pygame.K_4 and self.weapons:
-                slot = k - pygame.K_1
+            elif k in self.k_weapons and self.weapons:
+                slot = self.k_weapons.index(k)
                 if self.weapons.switch_weapon(slot):
                     self._sfx("menu_click")
             elif k == self.k_interact:
                 self._try_interact()
         elif st == GameState.PAUSED:
             self._pause_keydown(k)
-        elif st in (GameState.GAME_OVER, GameState.LEVEL_COMPLETE):
+        elif st == GameState.GAME_OVER:
+            self._game_over_keydown(k)
+        elif st == GameState.LEVEL_COMPLETE:
             if k in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
                 self._return_to_main_menu()
         elif st == GameState.CUTSCENE:
@@ -962,6 +1003,34 @@ class Game:
             self._terminal_keydown(k)
 
         return True
+
+    def _enter_game_over(self, title: str = "MISSION FAILED") -> None:
+        self.state = GameState.GAME_OVER
+        self.game_over_title = title
+        self.game_over_options = (
+            ["Retry from checkpoint", "Main Menu"] if has_save() else ["Main Menu"]
+        )
+        self.game_over_index = 0
+        self.death_fade = 0.0
+        self._grab_mouse(False)
+
+    def _game_over_keydown(self, k: int) -> None:
+        n = len(self.game_over_options) or 1
+        if k in (pygame.K_w, pygame.K_UP):
+            self.game_over_index = (self.game_over_index - 1) % n
+            self._sfx("menu_click")
+        elif k in (pygame.K_s, pygame.K_DOWN):
+            self.game_over_index = (self.game_over_index + 1) % n
+            self._sfx("menu_click")
+        elif k in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
+            label = self.game_over_options[self.game_over_index] if self.game_over_options else "Main Menu"
+            if label == "Retry from checkpoint":
+                self._continue_game()
+                if self.state == GameState.PLAYING:
+                    self.transition_alpha = 1.0
+                    self.transition_target = 0.0
+            else:
+                self._return_to_main_menu()
 
     def _handle_mousedown(self, event: pygame.event.Event) -> None:
         if self.state != GameState.PLAYING:
@@ -976,8 +1045,8 @@ class Game:
             return
         hits = self.weapons.fire(
             self.world_map,
-            self.player.camera.x,
-            self.player.camera.y,
+            self.player.x,
+            self.player.y,
             self.player.camera.angle,
             enemies=[
                 {"x": e.x, "y": e.y, "health": e.health, "entity_id": id(e)}
@@ -1033,44 +1102,20 @@ class Game:
     def _try_interact(self) -> None:
         if not (self.player and self.interactables):
             return
-        # Close terminal if one is open
-        if self.state == GameState.TERMINAL:
-            self.interactables.close_all_terminals()
-            self.state = GameState.PLAYING
-            self._grab_mouse(True)
-            return
         obj = self.interactables.check_interaction(self.player, self.world_map)
         if obj is None:
             return
         msg = self.interactables.interact(self.player, obj, self.world_map)
-        if msg and not isinstance(obj, AmmoPickup):
+        if msg:
             self._show_message(msg)
         # Handle side effects
         if isinstance(obj, Terminal):
             self.state = GameState.TERMINAL
             self._grab_mouse(False)
             self._sfx("terminal_beep")
-        elif isinstance(obj, Keycard):
-            self.stats["items_collected"] += 1
-            self._sfx("pickup")
-        elif isinstance(obj, WeaponPickup) and self.weapons:
-            slot = next((i for i, w in enumerate(WEAPON_DEFS) if w["id"] == obj.weapon_id), -1)
-            if self.weapons.unlock_weapon(slot):
-                self.stats["items_collected"] += 1
-                self._sfx("pickup")
-        elif isinstance(obj, AmmoPickup) and self.weapons:
-            slot = self._pick_ammo_slot(obj)
-            added = self.weapons.add_ammo(slot, obj.rounds) if slot is not None else 0
-            if added > 0:
-                obj.collected = True
-                name = WEAPON_DEFS[slot].get("name", WEAPON_DEFS[slot]["id"])
-                self._show_message(f"AMMO +{added} ({name})")
-                self.stats["items_collected"] += 1
-                self._sfx("pickup_ammo")
-            else:
-                self._show_message("AMMO FULL")
         elif isinstance(obj, HealthStation):
-            self._sfx("health_station")
+            if obj.used:
+                self._sfx("health_station")
         elif isinstance(obj, Door):
             self._sfx("door")
 
@@ -1244,43 +1289,146 @@ class Game:
         if k in (pygame.K_SPACE, pygame.K_RETURN, pygame.K_KP_ENTER):
             if not screen.text_fully_revealed:
                 # Fast-forward: reveal fully.
-                screen.char_progress = 1e9
                 if screen.pages:
                     page = screen.pages[screen.current_page_index]
                     full = screen._build_full_text(page)
                     screen.revealed_text = full
                     screen.char_progress = float(len(full))
+            elif screen.requires_choice:
+                self._show_message("[TERMINAL] SELECT AN OPTION", 2.0)
             else:
                 screen.next_page()
                 self._sfx("terminal_beep")
                 if not screen.is_open:
-                    self.interactables.complete_terminal(active_terminal)
-                    self._on_terminal_completed(active_terminal)
-                    # Closing the terminal returns us to playing.
-                    self.state = GameState.PLAYING
-                    self._grab_mouse(True)
+                    self._finish_terminal(active_terminal)
             return
         # Choice keys 1-4
         for i, key in enumerate((pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4)):
             if k == key:
-                result = screen.make_choice(str(i + 1))
-                if result is not None:
-                    self._show_message(f"[TERMINAL] {result}", 3.0)
-                    screen.next_page()
-                    self._sfx("terminal_beep")
-                    if not screen.is_open:
-                        self.interactables.complete_terminal(active_terminal)
-                        self._on_terminal_completed(active_terminal)
-                        self.state = GameState.PLAYING
-                        self._grab_mouse(True)
+                self._terminal_choice(screen, active_terminal, str(i + 1))
                 return
+
+    def _terminal_choice(
+        self, screen: Any, terminal: Terminal | None, key: str,
+    ) -> None:
+        result = screen.make_choice(key)
+        if result is None:
+            return
+        if not screen.choice_is_correct(key):
+            self._show_message("[TERMINAL] ACCESS DENIED", 3.0)
+            self._sfx("terminal_beep")
+            return
+        page = screen.current_page
+        solved_puzzle = page is not None and page.correct_choice is not None
+        self._show_message(f"[TERMINAL] {result}", 3.0)
+        screen.next_page()
+        self._sfx("terminal_beep")
+        if solved_puzzle:
+            # The puzzle itself is solved; do not require the player to sit
+            # through the confirmation page for the effect to apply.
+            self._complete_terminal(terminal)
+        if not screen.is_open:
+            self._finish_terminal(terminal)
+
+    def _finish_terminal(self, terminal: Terminal | None) -> None:
+        self._complete_terminal(terminal)
+        self.state = GameState.PLAYING
+        self._grab_mouse(True)
+
+    def _complete_terminal(self, terminal: Terminal | None) -> None:
+        if terminal is None or terminal.completed or not self.interactables:
+            return
+        self.interactables.complete_terminal(terminal)
+        self._on_terminal_completed(terminal)
 
     def _on_terminal_completed(self, terminal: Terminal | None) -> None:
         if terminal is None:
             return
-        if terminal.script == "terminal_camera_control" and self.interactables:
+        handler = self._terminal_scripts.get(terminal.script)
+        if handler is not None:
+            handler()
+
+    def _script_camera_control(self) -> None:
+        if self.interactables:
             self.interactables.disable_cameras()
             self._show_message("CAMERA NETWORK DISABLED")
+
+    def _script_comms_fragment(self, fragment_id: str) -> None:
+        if fragment_id in self.comms_fragments:
+            return
+        self.comms_fragments.add(fragment_id)
+        count = len(self.comms_fragments)
+        self._show_message(f"FRAGMENT {count}/{FRAGMENTS_REQUIRED}", 4.0)
+        if count >= FRAGMENTS_REQUIRED and self.self_destruct_remaining is None:
+            self._start_self_destruct()
+
+    def _start_self_destruct(self, seconds: float = SELF_DESTRUCT_SECONDS) -> None:
+        self.self_destruct_remaining = float(seconds)
+        self._beep_second = None
+        self.objective_text = "OBJECTIVE: SELF-DESTRUCT ACTIVE - reach the blast door and extract"
+        self._show_message("SELF DESTRUCT INITIATED", 4.0)
+        self._sfx("alarm")
+
+    def _update_self_destruct(self, dt: float) -> bool:
+        """Tick the countdown. Returns True if it expired this frame."""
+        if self.self_destruct_remaining is None:
+            return False
+        self.self_destruct_remaining = max(0.0, self.self_destruct_remaining - max(0.0, dt))
+        remaining = self.self_destruct_remaining
+        if remaining <= 0.0:
+            self._sfx("explosion")
+            self._add_shake(1.0, 12.0)
+            self._enter_game_over("SIGNAL CONSUMED")
+            return True
+        if remaining < 10.0:
+            sec = int(math.ceil(remaining))
+            if sec != self._beep_second:
+                self._beep_second = sec
+                self._sfx("countdown_beep")
+        return False
+
+    def _collect_pickups(self) -> None:
+        """Auto-collect floor pickups within 0.6 cells of the player."""
+        assert self.player and self.weapons and self.interactables
+        for obj in self.interactables.pickups_in_range(self.player, 0.6):
+            if isinstance(obj, Keycard):
+                msg = obj.interact(self.player)
+                if msg:
+                    self._show_message(msg)
+                self.stats["items_collected"] += 1
+                self._sfx("pickup")
+            elif isinstance(obj, WeaponPickup):
+                msg = obj.interact(self.player)
+                slot = next((i for i, w in enumerate(WEAPON_DEFS) if w["id"] == obj.weapon_id), -1)
+                if self.weapons.unlock_weapon(slot):
+                    self.stats["items_collected"] += 1
+                    self.weapons.switch_weapon(slot)
+                    self._sfx("pickup")
+                    if msg:
+                        self._show_message(msg)
+            elif isinstance(obj, AmmoPickup):
+                slot = self._pick_ammo_slot(obj)
+                added = self.weapons.add_ammo(slot, obj.rounds) if slot is not None else 0
+                if added > 0:
+                    obj.collected = True
+                    name = WEAPON_DEFS[slot].get("name", WEAPON_DEFS[slot]["id"])
+                    self._show_message(f"AMMO +{added} ({name})")
+                    self.stats["items_collected"] += 1
+                    self._sfx("pickup_ammo")
+                elif self.hud_message != "AMMO FULL" or self.hud_message_time <= 0:
+                    self._show_message("AMMO FULL")
+
+    def _update_cameras(self, dt: float) -> None:
+        assert self.player and self.interactables and self.enemies
+        alarmed = self.interactables.update_cameras(dt, self.player, self.world_map)
+        detecting = self.interactables.camera_detection > 0.0
+        if detecting and not self.camera_alert_active:
+            self._sfx("camera_alert")
+        self.camera_alert_active = detecting
+        if alarmed and self.interactables.trigger_alarm():
+            self.enemies.trigger_alarm_all(self.player.x, self.player.y)
+            self._sfx("alarm")
+            self._show_message("ALARM TRIGGERED")
 
     # ─── Transitions ───────────────────────────────────
 
@@ -1363,20 +1511,13 @@ class Game:
             if weapon.get("auto"):
                 self._fire()
 
-        for item in self.interactables.collect_items(self.player):
-            if isinstance(item, Keycard):
-                self.stats["items_collected"] += 1
-                self._sfx("pickup")
-
-        if self.interactables.camera_detects(self.player, self.world_map):
-            if self.interactables.trigger_alarm():
-                self.enemies.trigger_alarm_all(self.player.x, self.player.y)
-                self._sfx("alarm")
-                self._show_message("ALARM TRIGGERED")
+        self._collect_pickups()
+        self._update_cameras(dt)
 
         # Enemies
         damage_events = self.enemies.update(
             dt, self.world_map, self.player.x, self.player.y,
+            player_crouching=self.player.crouching,
         )
         for evt in damage_events:
             dmg = float(evt.get("damage", 0.0))
@@ -1413,10 +1554,10 @@ class Game:
 
         # Death check
         if not self.player.is_alive:
-            self.state = GameState.GAME_OVER
-            self._grab_mouse(False)
-            self.death_fade = 0.0
+            self._enter_game_over("MISSION FAILED")
             self._sfx("hurt")
+        else:
+            self._update_self_destruct(dt)
 
     def _update_terminal(self, dt: float) -> None:
         if self.interactables is None:
@@ -1553,6 +1694,21 @@ class Game:
         obj_surf = self.font_sm.render(self.objective_text, True, C_AMBER)
         self.screen.blit(obj_surf,
                          (config.SCREEN_WIDTH - obj_surf.get_width() - 20, 18))
+
+        # Self-destruct timer (top-center)
+        if self.self_destruct_remaining is not None:
+            rem = self.self_destruct_remaining
+            mins, secs = divmod(int(math.ceil(rem)), 60)
+            colour = C_RED if rem < 60.0 else C_AMBER
+            t_surf = self.font_lg.render(f"SELF DESTRUCT {mins:02d}:{secs:02d}", True, colour)
+            self.screen.blit(t_surf, ((config.SCREEN_WIDTH - t_surf.get_width()) // 2, 14))
+
+        # Camera detection warning
+        if self.interactables is not None and self.interactables.camera_detection > 0.0:
+            pct = int(self.interactables.camera_detection * 100)
+            w_surf = self.font_sm.render(f"CAMERA DETECTING {pct}%", True, C_RED)
+            y = 80 if self.self_destruct_remaining is not None else 20
+            self.screen.blit(w_surf, ((config.SCREEN_WIDTH - w_surf.get_width()) // 2, y))
 
         # HUD messages (center-bottom)
         if self.hud_message_time > 0 and self.hud_message:
@@ -1942,14 +2098,17 @@ class Game:
     # ── Game over / level complete ─────────────────────
 
     def _draw_game_over(self) -> None:
-        title = self.font_xl.render("MISSION FAILED", True, C_RED)
+        title = self.font_xl.render(self.game_over_title, True, C_RED)
         cx = (config.SCREEN_WIDTH - title.get_width()) // 2
         self.screen.blit(title, (cx, 160))
         self._draw_stats_block(280)
-        prompt = self.font_md.render("Press ENTER to return to menu", True, C_AMBER)
-        self.screen.blit(prompt,
-                         ((config.SCREEN_WIDTH - prompt.get_width()) // 2,
-                          config.SCREEN_HEIGHT - 90))
+        y = config.SCREEN_HEIGHT - 150
+        for i, label in enumerate(self.game_over_options):
+            selected = i == self.game_over_index
+            surf = self.font_md.render(("> " if selected else "  ") + label, True,
+                                       C_AMBER if selected else C_HUD)
+            self.screen.blit(surf, ((config.SCREEN_WIDTH - surf.get_width()) // 2, y))
+            y += 40
 
     def _draw_level_complete(self) -> None:
         title = self.font_xl.render("EXTRACTION SUCCESSFUL", True, C_GREEN)

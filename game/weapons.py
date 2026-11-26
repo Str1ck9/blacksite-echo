@@ -196,10 +196,16 @@ class WeaponState:
         # Track partially-reloaded shells for shotgun
         self._shells_in_chamber: list[int] = []
 
-        for w in WEAPON_DEFS:
+        for slot, w in enumerate(WEAPON_DEFS):
             if w["mag_size"] > 0:
-                self._mag.append(w["mag_size"])
-                self._reserve.append(w["max_ammo"])
+                if slot in self._unlocked:
+                    self._mag.append(w["mag_size"])
+                    self._reserve.append(w["max_ammo"])
+                else:
+                    # Locked ranged weapons start empty; ammo is granted on
+                    # first unlock (see unlock_weapon).
+                    self._mag.append(0)
+                    self._reserve.append(0)
                 self._shells_in_chamber.append(0)
             else:
                 # Melee: infinite
@@ -275,6 +281,12 @@ class WeaponState:
             return False
         was_locked = slot not in self._unlocked
         self._unlocked.add(slot)
+        if was_locked:
+            w = WEAPON_DEFS[slot]
+            if w["mag_size"] > 0:
+                self._mag[slot] = w["mag_size"]
+                pickup = int(getattr(config, f"{w['id'].upper()}_PICKUP_RESERVE", 0))
+                self._reserve[slot] = min(w["max_ammo"], pickup)
         return was_locked
 
     def set_unlocked_slots(self, slots: set[int]) -> None:
