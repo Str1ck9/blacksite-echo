@@ -55,6 +55,7 @@ from game.interact import (  # noqa: E402
     AmmoPickup,
     Door,
     DoorState,
+    HealthPickup,
     HealthStation,
     InteractableManager,
     Keycard,
@@ -697,6 +698,7 @@ class Game:
         self.self_destruct_remaining: float | None = None
         self._beep_second: int | None = None
         self.camera_alert_active: bool = False
+        self._alert_last: dict[str, float] = {}   # enemy kind -> game_time of last alert sound
         self.game_over_title: str = "MISSION FAILED"
         self.game_over_options: list[str] = []
         self.game_over_index: int = 0
@@ -751,7 +753,8 @@ class Game:
             pass
         self.mouse_grabbed = grab
 
-    def _sfx(self, name: str, position: tuple[float, float] | None = None) -> None:
+    def _sfx(self, name: str, position: tuple[float, float] | None = None,
+             volume: float = 1.0) -> None:
         if self.audio is None:
             return
         listener_pos = (0.0, 0.0)
@@ -762,9 +765,24 @@ class Game:
         try:
             self.audio.play_sound(name, position=position,
                                   listener_pos=listener_pos,
-                                  listener_angle=listener_angle)
+                                  listener_angle=listener_angle,
+                                  volume=volume)
         except Exception:
             pass
+
+    def _pause_audio(self) -> None:
+        if self.audio is not None:
+            try:
+                self.audio.pause()
+            except Exception:
+                pass
+
+    def _resume_audio(self) -> None:
+        if self.audio is not None:
+            try:
+                self.audio.resume()
+            except Exception:
+                pass
 
     # ─── Game session setup ────────────────────────────
 
@@ -884,6 +902,8 @@ class Game:
         self.world_map = []
         self.triggers_fired = set()
         self.show_map = False
+        self._alert_last.clear()
+        self._resume_audio()
 
     def _return_to_main_menu(self) -> None:
         self._clear_session()
@@ -975,7 +995,8 @@ class Game:
                 self.menu_index = 0
                 self.menu_options = ["Resume", "Settings", "Save", "Quit to Menu"]
                 self._grab_mouse(False)
-                self._sfx("menu_click")
+                self._pause_audio()
+                self._sfx("menu_click")   # after pause: new sounds are not paused
             elif k == self.k_mouse_release:
                 self._grab_mouse(not self.mouse_grabbed)
             elif k == self.k_map:
@@ -1096,7 +1117,6 @@ class Game:
             )
             if killed:
                 self.stats["enemies_killed"] += 1
-                self._sfx("enemy_death")
                 self._show_message(f"{kind.upper()} down", 1.5)
 
     def _try_interact(self) -> None:
@@ -1112,12 +1132,12 @@ class Game:
         if isinstance(obj, Terminal):
             self.state = GameState.TERMINAL
             self._grab_mouse(False)
-            self._sfx("terminal_beep")
+            self._sfx("terminal_beep", (obj.x, obj.y))
         elif isinstance(obj, HealthStation):
             if obj.used:
-                self._sfx("health_station")
+                self._sfx("health_station", (obj.x, obj.y))
         elif isinstance(obj, Door):
-            self._sfx("door")
+            self._sfx("door", (obj.x, obj.y))
 
     def _pick_ammo_slot(self, obj: AmmoPickup) -> int | None:
         """Choose which weapon an ammo box feeds, or None if nothing has room."""
@@ -1197,11 +1217,13 @@ class Game:
         elif k == pygame.K_ESCAPE:
             self.state = GameState.PLAYING
             self._grab_mouse(True)
+            self._resume_audio()
         elif k in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
             choice = opts[self.menu_index]
             if choice == "Resume":
                 self.state = GameState.PLAYING
                 self._grab_mouse(True)
+                self._resume_audio()
             elif choice == "Settings":
                 self._settings_return_state = GameState.PAUSED
                 self.state = GameState.SETTINGS
@@ -1367,7 +1389,8 @@ class Game:
         self._beep_second = None
         self.objective_text = "OBJECTIVE: SELF-DESTRUCT ACTIVE - reach the blast door and extract"
         self._show_message("SELF DESTRUCT INITIATED", 4.0)
-        self._sfx("alarm")
+        self._sfx("alarm", self.interactables.alarm_position()
+                  if self.interactables else None)
 
     def _update_self_destruct(self, dt: float) -> bool:
         """Tick the countdown. Returns True if it expired this frame."""
@@ -1396,14 +1419,14 @@ class Game:
                 if msg:
                     self._show_message(msg)
                 self.stats["items_collected"] += 1
-                self._sfx("pickup")
+                self._sfx("pickup", (obj.x, obj.y))
             elif isinstance(obj, WeaponPickup):
                 msg = obj.interact(self.player)
                 slot = next((i for i, w in enumerate(WEAPON_DEFS) if w["id"] == obj.weapon_id), -1)
                 if self.weapons.unlock_weapon(slot):
                     self.stats["items_collected"] += 1
                     self.weapons.switch_weapon(slot)
-                    self._sfx("pickup")
+                    self._sfx("pickup", (obj.x, obj.y))
                     if msg:
                         self._show_message(msg)
             elif isinstance(obj, AmmoPickup):
@@ -1414,9 +1437,15 @@ class Game:
                     name = WEAPON_DEFS[slot].get("name", WEAPON_DEFS[slot]["id"])
                     self._show_message(f"AMMO +{added} ({name})")
                     self.stats["items_collected"] += 1
-                    self._sfx("pickup_ammo")
+                    self._sfx("pickup_ammo", (obj.x, obj.y))
                 elif self.hud_message != "AMMO FULL" or self.hud_message_time <= 0:
                     self._show_message("AMMO FULL")
+            elif isinstance(obj, HealthPickup):
+                healed = obj.collect(self.player)
+                if healed > 0:
+                    self._show_message(f"HEALTH +{int(round(healed))}", 1.5)
+                    self.stats["items_collected"] += 1
+                    self._sfx("pickup", (obj.x, obj.y))
 
     def _update_cameras(self, dt: float) -> None:
         assert self.player and self.interactables and self.enemies
@@ -1427,7 +1456,7 @@ class Game:
         self.camera_alert_active = detecting
         if alarmed and self.interactables.trigger_alarm():
             self.enemies.trigger_alarm_all(self.player.x, self.player.y)
-            self._sfx("alarm")
+            self._sfx("alarm", self.interactables.alarm_position())
             self._show_message("ALARM TRIGGERED")
 
     # ─── Transitions ───────────────────────────────────
@@ -1536,6 +1565,8 @@ class Game:
                         self.hit_indicator_angle = (rel + math.pi) % math.tau - math.pi
                         self.hit_indicator_time = 1.2
 
+        self._play_enemy_events()
+
         # Interactables
         occupants = [(self.player.x, self.player.y)]
         occupants.extend((e.x, e.y) for e in self.enemies.alive_enemies)
@@ -1558,6 +1589,56 @@ class Game:
             self._sfx("hurt")
         else:
             self._update_self_destruct(dt)
+
+    # Enemy event -> (sound, volume) for events that map one-to-one.
+    _ENEMY_EVENT_SOUNDS = {
+        "hurt": ("guard_pain", 1.0),
+        "died": ("enemy_death", 1.0),
+        "roared": ("heavy_roar", 1.0),
+        "charge": ("heavy_charge", 1.0),
+    }
+    _ALERT_SOUNDS = {"guard": "guard_alert", "drone": "drone_hum", "heavy": "heavy_roar"}
+    _ALERT_COOLDOWN = 1.5      # seconds, per enemy kind
+    _ENEMY_SHOT_VOLUME = 0.6   # quieter than the player's own weapon
+    _HEALTH_DROP_AMOUNT = 25.0
+    _AMMO_DROP_ROUNDS = 10
+
+    def _play_enemy_events(self) -> None:
+        """Drain EnemyManager events: positional sounds and loot drops.
+
+        Dropped pickups are added to the InteractableManager so they render and
+        collect like level pickups, but they are not part of the save file and
+        vanish on save/load.
+        """
+        drain = getattr(self.enemies, "drain_events", None)
+        if drain is None or self.interactables is None:
+            return
+        for evt in drain():
+            kind = str(evt.get("kind", ""))
+            etype = evt.get("type")
+            try:
+                pos = (float(evt["x"]), float(evt["y"]))
+            except (KeyError, TypeError, ValueError):
+                pos = None
+            if etype == "fired":
+                self._sfx("pistol_shot", pos, self._ENEMY_SHOT_VOLUME)
+            elif etype == "alerted":
+                name = self._ALERT_SOUNDS.get(kind)
+                last = self._alert_last.get(kind)
+                if name and (last is None or self.game_time - last >= self._ALERT_COOLDOWN):
+                    self._alert_last[kind] = self.game_time
+                    self._sfx(name, pos)
+            elif etype in self._ENEMY_EVENT_SOUNDS:
+                name, vol = self._ENEMY_EVENT_SOUNDS[etype]
+                self._sfx(name, pos, vol)
+            elif etype == "drop" and pos is not None:
+                if evt.get("item") == "health":
+                    self.interactables.add_object(HealthPickup(
+                        x=pos[0], y=pos[1], amount=self._HEALTH_DROP_AMOUNT))
+                elif evt.get("item") == "ammo":
+                    self.interactables.add_object(AmmoPickup(
+                        x=pos[0], y=pos[1], weapon_slot=None,
+                        rounds=self._AMMO_DROP_ROUNDS))
 
     def _update_terminal(self, dt: float) -> None:
         if self.interactables is None:
@@ -1594,7 +1675,8 @@ class Game:
         elif t == "alarm":
             if self.enemies is not None and self.player is not None:
                 self.enemies.trigger_alarm_all(self.player.x, self.player.y)
-                self._sfx("alarm")
+                self._sfx("alarm", self.interactables.alarm_position()
+                          if self.interactables else None)
                 self._show_message("ALARM TRIGGERED")
         elif t == "spawn_enemies":
             if self.enemies is not None:
@@ -1662,6 +1744,9 @@ class Game:
                 elif isinstance(obj, AmmoPickup) and not obj.collected:
                     sprites.append(Sprite(x=obj.x, y=obj.y, kind="pickup", scale=0.4,
                                           tex_name="ammo_box"))
+                elif isinstance(obj, HealthPickup) and not obj.collected:
+                    sprites.append(Sprite(x=obj.x, y=obj.y, kind="pickup", scale=0.35,
+                                          tex_name="medkit"))
                 elif isinstance(obj, HealthStation) and not obj.used:
                     sprites.append(Sprite(x=obj.x, y=obj.y, kind="pickup", scale=0.6,
                                           tex_name="medkit"))

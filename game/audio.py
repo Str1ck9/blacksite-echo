@@ -3,14 +3,15 @@ BLACKSITE: ECHO — Audio Manager
 Positional audio, sound generation, music playback.
 """
 
+import logging
 import math
-import os
-import sys
 from pathlib import Path
 
 import numpy as np
 
 import config
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -175,7 +176,6 @@ def _sweep(f_start: float, f_end: float, duration: float,
     n = int(_SAMPLE_RATE * duration)
     if n <= 0:
         return np.zeros(0, dtype=np.float64)
-    t = np.linspace(0, duration, n, endpoint=False)
     # Instantaneous frequency ramps linearly; phase = 2π ∫f dt
     freqs = np.linspace(f_start, f_end, n)
     phase = 2 * np.pi * np.cumsum(freqs) / _SAMPLE_RATE
@@ -668,6 +668,7 @@ class AudioManager:
 
         self._cache_dir = Path(cache_dir) if cache_dir is not None else None
         self._available = True
+        self._warned_missing: set[str] = set()
         try:
             pygame.mixer.init(frequency=_SAMPLE_RATE,
                               size=-_BIT_DEPTH,
@@ -772,7 +773,8 @@ class AudioManager:
 
     def play_sound(self, name: str, position: tuple[float, float] | None = None,
                    listener_pos: tuple[float, float] = (0, 0),
-                   listener_angle: float = 0) -> None:
+                   listener_angle: float = 0,
+                   volume: float = 1.0) -> None:
         """Play a named sound effect with optional positional audio.
 
         Parameters
@@ -785,17 +787,21 @@ class AudioManager:
             Current listener position.
         listener_angle : float
             Listener facing direction in degrees (0 = +x axis, CCW).
+        volume : float
+            Per-call gain multiplier (0..1) applied on top of the SFX volume.
         """
         if not self._available:
             return
         sound = self.sounds.get(name)
         if sound is None:
-            print(f"[Audio] Sound '{name}' not found, skipping.")
+            if name not in self._warned_missing:
+                self._warned_missing.add(name)
+                logger.warning("Sound '%s' not found, skipping (further misses silenced).", name)
             return
 
         # Do the distance check before channel allocation so inaudible sounds
         # cannot steal an active channel.
-        vol = self.master_volume * self.sfx_volume
+        vol = self.master_volume * self.sfx_volume * max(0.0, min(1.0, volume))
         if position is not None:
             dx = position[0] - listener_pos[0]
             dy = position[1] - listener_pos[1]
@@ -869,6 +875,22 @@ class AudioManager:
         self.ambient_channel.set_volume(vol, vol)
         self.ambient_channel.play(sound, loops=-1)
         self.ambient_name = name
+
+    def pause(self) -> None:
+        """Pause all playing sound effects, the ambient bed and music."""
+        if not self._available:
+            return
+        import pygame
+        pygame.mixer.pause()
+        pygame.mixer.music.pause()
+
+    def resume(self) -> None:
+        """Resume everything paused by :meth:`pause`."""
+        if not self._available:
+            return
+        import pygame
+        pygame.mixer.unpause()
+        pygame.mixer.music.unpause()
 
     def stop_ambient(self) -> None:
         if not self._available:

@@ -34,6 +34,7 @@ class InteractableType(enum.Enum):
     VENT = "vent"
     ALARM_PANEL = "alarm_panel"
     AMMO_PICKUP = "ammo_pickup"
+    HEALTH_PICKUP = "health_pickup"
 
 
 class DoorState(enum.Enum):
@@ -411,6 +412,35 @@ class AmmoPickup(Interactable):
 
 
 @dataclass
+class HealthPickup(Interactable):
+    """A medkit dropped by an enemy; auto-collected on contact.
+
+    Only collected while the player is below max health, so walking over it
+    at full health leaves it on the floor for later.
+
+    Dropped pickups are runtime-only: they are not written to save files and
+    do not survive a save/load round trip.
+    """
+    amount: float = 25.0
+    collected: bool = False
+
+    def __post_init__(self) -> None:
+        self._type = InteractableType.HEALTH_PICKUP
+
+    def get_interact_prompt(self) -> str:
+        return ""  # auto-collected on contact
+
+    def collect(self, player: Any) -> float:
+        """Heal *player* if hurt. Returns the health actually restored."""
+        if self.collected or player.health >= player.max_health:
+            return 0.0
+        before = player.health
+        player.heal(self.amount)
+        self.collected = True
+        return float(player.health - before)
+
+
+@dataclass
 class SecurityCamera:
     """A directional camera sensor that can raise the level alarm."""
     x: float
@@ -607,6 +637,13 @@ class InteractableManager:
         vent_a.linked_vent = vent_b
         vent_b.linked_vent = vent_a
 
+    def alarm_position(self) -> tuple[float, float] | None:
+        """World position of the first alarm panel, or None if the level has none."""
+        if self._alarm_panels:
+            panel = self._alarm_panels[0]
+            return (panel.x, panel.y)
+        return None
+
     def get_door(self, door_id: str) -> Door | None:
         return self._doors.get(door_id)
 
@@ -648,7 +685,7 @@ class InteractableManager:
 
         for obj in self.objects:
             # Floor pickups are auto-collected on contact; never prompt for them.
-            if isinstance(obj, (Keycard, WeaponPickup, AmmoPickup)):
+            if isinstance(obj, (Keycard, WeaponPickup, AmmoPickup, HealthPickup)):
                 continue
 
             # For other interactables, check range + facing
@@ -737,7 +774,7 @@ class InteractableManager:
         found: list[Interactable] = []
         r2 = radius * radius
         for obj in self.objects:
-            if not isinstance(obj, (Keycard, WeaponPickup, AmmoPickup)) or obj.collected:
+            if not isinstance(obj, (Keycard, WeaponPickup, AmmoPickup, HealthPickup)) or obj.collected:
                 continue
             dx = obj.x - player.x
             dy = obj.y - player.y

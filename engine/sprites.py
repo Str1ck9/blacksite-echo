@@ -45,6 +45,8 @@ class Sprite:
     anim_speed: float = 6.0            # frames/sec for multi-frame sheets
     grounded: bool = True              # rest base on floor line vs. eye level
     fog_cap: float = 1.0               # max fog blend (enemies stay visible in fog)
+    anim_row: int = 0                  # sheet row (enemy sheets: 0 walk, 1 attack, 2 hurt, 3 death)
+    frame: int | None = None           # fixed frame index (overrides anim_time); -1 = last
 
 
 def draw_sprites(
@@ -145,11 +147,13 @@ def _resolve_texture(sprite: Sprite, anim_time: float) -> np.ndarray | None:
     """Return the (fw, fh, 4) frame to draw for this sprite, or None."""
     if not sprite.tex_name:
         return None
-    frames = assets.sprite_frames(sprite.tex_name)
+    frames = assets.sprite_frames(sprite.tex_name, sprite.anim_row)
     if frames is None or frames.shape[0] == 0:
         return None
     if frames.shape[0] == 1:
         return frames[0]
+    if sprite.frame is not None:
+        return frames[max(-frames.shape[0], min(frames.shape[0] - 1, sprite.frame))]
     frame_idx = int(anim_time * sprite.anim_speed) % frames.shape[0]
     return frames[frame_idx]
 

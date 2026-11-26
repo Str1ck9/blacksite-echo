@@ -12,7 +12,7 @@ Public:
     load_rgba(path)             -> (W, H, 4) uint8  | None
     load_rgb(path)              -> (W, H, 3) uint8  | None
     wall_texture(wall_type)     -> (S, S, 3) uint8  | None
-    sprite_frames(name)         -> (N, fw, fh, 4) uint8 | None
+    sprite_frames(name, row=0)  -> (N, fw, fh, 4) uint8 | None
     weapon_surface(weapon_id)   -> pygame.Surface   | None
     muzzle_surface()            -> pygame.Surface   | None
     title_surface()             -> pygame.Surface   | None
@@ -43,7 +43,7 @@ WALL_FILES: dict[int, str] = {
     99: "wall_door",
 }
 
-# Enemy sheets are an 8x4 grid of 64px frames; row 0 is the idle/scan cycle.
+# Enemy sheets are an 8x4 grid of 64px frames; rows: idle/walk, attack, hurt, death.
 _ENEMY_FRAME = 64
 _ENEMY_ANIM_FRAMES = 8
 
@@ -105,11 +105,12 @@ def wall_texture(wall_type: int) -> np.ndarray | None:
 
 
 @functools.lru_cache(maxsize=None)
-def sprite_frames(name: str) -> np.ndarray | None:
+def sprite_frames(name: str, row: int = 0) -> np.ndarray | None:
     """Return animation frames as (N, fw, fh, 4) uint8, indexed [frame, x, y].
 
-    Enemy sheets are split into their row-0 animation cycle; everything else is
-    treated as a single-frame image.
+    Enemy sheets are an 8x4 grid: row 0 idle/walk, 1 attack, 2 hurt, 3 death.
+    *row* selects the cycle; a missing or fully transparent row falls back to
+    row 0. Everything else is treated as a single-frame image (row ignored).
     """
     sheet = load_rgba(str(ASSETS / "sprites" / f"{name}.png"))
     if sheet is None:
@@ -117,7 +118,10 @@ def sprite_frames(name: str) -> np.ndarray | None:
     w, h, _ = sheet.shape
     if name.startswith("enemy_") and w >= _ENEMY_FRAME * _ENEMY_ANIM_FRAMES and h >= _ENEMY_FRAME:
         f = _ENEMY_FRAME
-        frames = [sheet[i * f:(i + 1) * f, 0:f, :] for i in range(_ENEMY_ANIM_FRAMES)]
+        r = int(row)
+        if r < 0 or (r + 1) * f > h or not sheet[:, r * f:(r + 1) * f, 3].any():
+            r = 0
+        frames = [sheet[i * f:(i + 1) * f, r * f:(r + 1) * f, :] for i in range(_ENEMY_ANIM_FRAMES)]
         return np.ascontiguousarray(np.stack(frames, axis=0))
     return np.ascontiguousarray(sheet[np.newaxis, ...])
 

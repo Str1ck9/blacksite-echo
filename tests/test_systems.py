@@ -93,13 +93,18 @@ class SystemsTests(unittest.TestCase):
         corridor = [[1] * 14] + [[1] + [0] * 12 + [1]] + [[1] * 14]
         heavy = Enemy(EnemyType.HEAVY, 3.5, 1.5)
         heavy.charge_cooldown = 0.0                         # ready to lunge
-        start_x = heavy.x
         events = heavy.update(1 / 60, corridor, 9.5, 1.5, [])  # player ~6 cells ahead, LOS clear
         self.assertEqual(heavy.state, AIState.CHASE)
         self.assertIn("roared", events)
+        # Roar telegraph: the heavy holds still, then lunges at charge speed.
+        dt = 1 / 60
+        steps = int(config.HEAVY_ROAR_TIME / dt) + 2
+        for _ in range(steps):
+            heavy.update(dt, corridor, 9.5, 1.5, [])
         self.assertGreater(heavy._charge_timer, 0.0)
-        moved = heavy.x - start_x
-        self.assertGreater(moved, heavy.move_speed * (1 / 60) * 1.5)  # faster than a walk
+        before = heavy.x
+        heavy.update(dt, corridor, 9.5, 1.5, [])
+        self.assertGreater(heavy.x - before, heavy.move_speed * dt * 1.5)  # faster than a walk
 
     # ── vent safety ──────────────────────────────────────────
     def test_vent_refuses_blocked_exit(self) -> None:

@@ -121,6 +121,19 @@ AI_SEARCH_TIME = 5.0           # seconds before giving up search
 AI_ALERT_FADE = 3.0            # seconds alert lasts without stimulus
 AI_VISION_CONE_DEG = 120       # patrolling/idle enemies only see within this cone
 AI_CROUCH_SIGHT_MULT = 0.6     # detection radius multiplier while player crouches
+AI_REPATH_INTERVAL = 0.4       # seconds between path recomputes per enemy
+AI_PATH_MAX_NODES = 1500       # A* expansion cap per search
+AI_WAYPOINT_REACHED = 0.2      # cells: distance at which a path node is consumed
+ENEMY_RADIUS = 0.25            # collision radius vs walls
+ENEMY_SEPARATION = 0.6         # min centre distance between living enemies
+ENEMY_PLAYER_MIN_DIST = 0.5    # enemies keep at least this far from the player
+ENEMY_DEATH_TIME = 0.6         # seconds of DYING animation before DEAD
+ENEMY_CORPSE_SCALE = 0.6       # corpse sprite scale relative to the living sprite
+ENEMY_FLINCH_TIME = 0.15
+HEAVY_ROAR_TIME = 0.35         # telegraph before the lunge
+HEAVY_CHARGE_TIME = 0.6        # lunge duration
+HEAVY_CHARGE_MIN_DIST = 2.0
+HEAVY_CHARGE_MAX_DIST = 8.0
 
 # ── Interaction ──────────────────────────────────────────
 INTERACT_RANGE = 1.5           # grid cells

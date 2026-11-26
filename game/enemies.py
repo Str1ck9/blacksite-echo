@@ -20,6 +20,7 @@ from typing import Sequence
 
 import config
 from engine.sprites import Sprite
+from game.pathfinding import find_path
 from game.physics import raycast_hit, resolve_movement
 
 
@@ -87,6 +88,12 @@ class Enemy:
     # ── heavy specific ────────────────────────────────────
     charge_cooldown: float = 0.0
     _charge_timer: float = 0.0        # >0 while mid-lunge (uses HEAVY_CHARGE_SPEED)
+    _roar_timer: float = 0.0          # >0 while telegraphing a charge
+
+    # ── navigation ────────────────────────────────────────
+    _path: list[tuple[float, float]] = field(default_factory=list)
+    _path_goal: tuple[int, int] | None = None
+    _path_timer: float = 0.0
 
     # ── visual ────────────────────────────────────────────
     sprite_kind: str = ""
@@ -141,8 +148,15 @@ class Enemy:
         noises: list[NoiseEvent],
         player_crouching: bool = False,
     ) -> list[str]:
-        """Tick this enemy. Returns list of events: ["fired", "charged", "roared", "died", "dropped_ammo", "dropped_health"]."""
+        """Tick this enemy. Returns raw event tags: "fired", "drone_charge",
+        "heavy_melee", "roared", "charge"."""
         if self.state == AIState.DEAD:
+            return []
+        if self.state == AIState.DYING:
+            self.death_timer -= dt
+            if self.death_timer <= 0:
+                self.death_timer = 0.0
+                self.state = AIState.DEAD
             return []
 
         events: list[str] = []
@@ -164,6 +178,13 @@ class Enemy:
             self._charge_timer -= dt
         if self._flinch_timer > 0:
             self._flinch_timer -= dt
+        if self._path_timer > 0:
+            self._path_timer -= dt
+        if self._roar_timer > 0:
+            self._roar_timer -= dt
+            if self._roar_timer <= 0:
+                self._charge_timer = float(config.HEAVY_CHARGE_TIME)
+                events.append("charge")
 
         # Check stimuli
         dist_to_player = math.hypot(self.x - player_x, self.y - player_y)
@@ -183,19 +204,26 @@ class Enemy:
         if self.state == AIState.PATROL:
             self._patrol(dt, world_map)
         elif self.state == AIState.ALERT:
-            self._move_toward(dt, *self._alert_target, world_map)
+            self._navigate(dt, *self._alert_target, world_map)
         elif self.state == AIState.CHASE:
             self._last_known_player = (player_x, player_y)
             speed_override = None
             if self.etype == EnemyType.HEAVY:
-                # Begin a charge: roar telegraph, then lunge at charge speed.
-                if self.charge_cooldown <= 0 and 2.0 < dist_to_player <= 8.0:
+                # Begin a charge: roar telegraph (stand still), then lunge.
+                if (self.charge_cooldown <= 0 and self._roar_timer <= 0
+                        and self._charge_timer <= 0
+                        and float(config.HEAVY_CHARGE_MIN_DIST) < dist_to_player
+                        <= float(config.HEAVY_CHARGE_MAX_DIST)):
                     self.charge_cooldown = float(config.HEAVY_CHARGE_COOLDOWN)
-                    self._charge_timer = 0.6
+                    self._roar_timer = float(config.HEAVY_ROAR_TIME)
                     events.append("roared")
                 if self._charge_timer > 0:
                     speed_override = float(config.HEAVY_CHARGE_SPEED)
-            self._move_toward(dt, player_x, player_y, world_map, speed_override)
+            if self._roar_timer <= 0:
+                if can_see:
+                    self._move_toward(dt, player_x, player_y, world_map, speed_override)
+                else:
+                    self._navigate(dt, player_x, player_y, world_map, speed_override)
             # Face player
             self.angle = math.atan2(player_y - self.y, player_x - self.x)
         elif self.state == AIState.ATTACK:
@@ -204,7 +232,7 @@ class Enemy:
                 events.append(result)
         elif self.state == AIState.SEARCH:
             if self._last_known_player:
-                self._move_toward(dt, *self._last_known_player, world_map)
+                self._navigate(dt, *self._last_known_player, world_map)
 
         # Check if within patrol range when searching — time out
         if self.state == AIState.SEARCH and self._search_timer <= 0:
@@ -355,8 +383,37 @@ class Enemy:
         self.x, self.y = resolve_movement(
             world_map, self.x, self.y,
             self.x + dx, self.y + dy,
-            0.25,
+            float(config.ENEMY_RADIUS),
         )
+
+    def _navigate(
+        self,
+        dt: float,
+        tx: float,
+        ty: float,
+        world_map: Sequence[Sequence[int]],
+        speed_override: float | None = None,
+    ) -> None:
+        """Move toward (tx, ty) along an A* path, repathing on a timer or goal change."""
+        goal = (int(tx), int(ty))
+        if (int(self.x), int(self.y)) == goal:
+            self._path = []
+            self._path_goal = goal
+            self._move_toward(dt, tx, ty, world_map, speed_override)
+            return
+        if self._path_timer <= 0 or goal != self._path_goal:
+            path = find_path(world_map, (self.x, self.y), (tx, ty))
+            # Unreachable / over budget: fall back to steering straight.
+            self._path = path if path is not None else [(tx, ty)]
+            self._path_goal = goal
+            self._path_timer = float(config.AI_REPATH_INTERVAL)
+        reached = float(config.AI_WAYPOINT_REACHED)
+        while len(self._path) > 1 and math.hypot(
+            self._path[0][0] - self.x, self._path[0][1] - self.y
+        ) < reached:
+            self._path.pop(0)
+        nx, ny = self._path[0] if self._path else (tx, ty)
+        self._move_toward(dt, nx, ny, world_map, speed_override)
 
     def _patrol(self, dt: float, world_map: Sequence[Sequence[int]]) -> None:
         """Follow patrol waypoints."""
@@ -370,7 +427,7 @@ class Enemy:
         elif self._idle_timer > 0:
             return
         else:
-            self._move_toward(dt, target[0], target[1], world_map)
+            self._navigate(dt, target[0], target[1], world_map)
             self.angle = math.atan2(target[1] - self.y, target[0] - self.x)
 
     def _pick_nearest_patrol(self) -> None:
@@ -406,7 +463,7 @@ class Enemy:
                 self.y,
                 self.x + (dx / dist) * self.move_speed * dt,
                 self.y + (dy / dist) * self.move_speed * dt,
-                0.25,
+                float(config.ENEMY_RADIUS),
             )
             self._attack_cooldown = 0.8
             return "drone_charge"
@@ -419,20 +476,30 @@ class Enemy:
         elif self.etype == EnemyType.HEAVY:
             # Point-blank slam. The charge/roar telegraph is handled in CHASE.
             self._charge_timer = 0.0
+            self._roar_timer = 0.0
             self._attack_cooldown = 1.5
             return "heavy_melee"
         return None
 
     def take_damage(self, amount: float) -> bool:
         """Apply damage. Returns True if enemy died."""
+        if not self.is_alive:
+            return False
         self.health -= amount
-        self._flinch_timer = 0.15
+        self._flinch_timer = float(config.ENEMY_FLINCH_TIME)
         if self.health <= 0:
             self.health = 0
-            self.state = AIState.DEAD
-            self.death_timer = 0.5
+            self.state = AIState.DYING
+            self.death_timer = float(config.ENEMY_DEATH_TIME)
+            self._path = []
+            self._roar_timer = 0.0
+            self._charge_timer = 0.0
             return True
         return False
+
+    @property
+    def is_alive(self) -> bool:
+        return self.state not in (AIState.DEAD, AIState.DYING)
 
     def get_damage_to_player(self, player_x: float, player_y: float) -> float:
         """Calculate damage to deal to player based on enemy type and accuracy."""
@@ -450,24 +517,51 @@ class Enemy:
         """Create a Sprite for rendering this enemy."""
         # Cap fog on enemies so a hostile that can engage you never fades to
         # invisibility inside the level's short fog distance.
+        tex = f"enemy_{self.sprite_kind}"
+        base_scale = 0.5 if self.etype == EnemyType.DRONE else (
+            1.15 if self.etype == EnemyType.HEAVY else 0.9)
+        if self.state == AIState.DEAD:
+            # Corpse: last death frame, on the floor, smaller. Static frame.
+            return Sprite(
+                kind=self.sprite_kind, x=self.x, y=self.y,
+                scale=base_scale * float(config.ENEMY_CORPSE_SCALE), grounded=True,
+                tex_name=tex, anim_row=3, frame=-1, fog_cap=0.35,
+            )
+        if self.state == AIState.DYING:
+            total = max(float(config.ENEMY_DEATH_TIME), 1e-6)
+            progress = 1.0 - max(0.0, self.death_timer) / total
+            return Sprite(
+                kind=self.sprite_kind, x=self.x, y=self.y,
+                scale=base_scale, grounded=True,
+                tex_name=tex, anim_row=3, frame=min(7, int(progress * 8)),
+                fog_cap=0.35,
+            )
+        if self._flinch_timer > 0:
+            row = 2
+        elif self.state == AIState.ATTACK or self._roar_timer > 0:
+            row = 1
+        else:
+            row = 0
         if self.etype == EnemyType.DRONE:
             # Drones hover as small orbs at roughly torso height.
             return Sprite(
                 kind=self.sprite_kind, x=self.x, y=self.y,
                 scale=0.5, v_offset=0.4, grounded=False,
-                tex_name=f"enemy_{self.sprite_kind}", anim_speed=8.0,
-                fog_cap=0.35,
+                tex_name=tex, anim_speed=8.0,
+                fog_cap=0.35, anim_row=row,
             )
-        scale = 1.15 if self.etype == EnemyType.HEAVY else 0.9
         return Sprite(
             kind=self.sprite_kind, x=self.x, y=self.y,
-            scale=scale, grounded=True,
-            tex_name=f"enemy_{self.sprite_kind}", anim_speed=6.0,
-            fog_cap=0.35,
+            scale=base_scale, grounded=True,
+            tex_name=tex, anim_speed=6.0,
+            fog_cap=0.35, anim_row=row,
         )
 
 
 # ── EnemyManager ───────────────────────────────────────────
+
+_CALM_STATES = (AIState.PATROL, AIState.IDLE)
+_ENGAGED_STATES = (AIState.ALERT, AIState.CHASE, AIState.ATTACK)
 
 class EnemyManager:
     """Manages all enemies in a level."""
@@ -476,11 +570,21 @@ class EnemyManager:
         self._enemies: list[Enemy] = enemies if enemies is not None else []
         self._noises: list[NoiseEvent] = []
         self._pending_noises: list[NoiseEvent] = []
-        self._dead_queue: list[Enemy] = []  # enemies waiting for death cleanup
+        self._events: list[dict] = []       # non-damage events for drain_events()
 
     @property
     def alive_enemies(self) -> list[Enemy]:
-        return [e for e in self._enemies if e.state != AIState.DEAD]
+        return [e for e in self._enemies if e.is_alive]
+
+    def drain_events(self) -> list[dict]:
+        """Return and clear queued non-damage events since the last call."""
+        out, self._events = self._events, []
+        return out
+
+    def _emit(self, etype: str, enemy: Enemy, **extra) -> None:
+        evt = {"type": etype, "kind": enemy.sprite_kind, "x": enemy.x, "y": enemy.y}
+        evt.update(extra)
+        self._events.append(evt)
 
     @property
     def all_enemies(self) -> list[Enemy]:
@@ -500,7 +604,9 @@ class EnemyManager:
     def trigger_alarm_all(self, player_x: float | None = None, player_y: float | None = None) -> None:
         """Alert all enemies, optionally giving them the player's last position."""
         for enemy in self._enemies:
-            if enemy.state != AIState.DEAD:
+            if enemy.is_alive:
+                if enemy.state in _CALM_STATES:
+                    self._emit("alerted", enemy)
                 enemy.state = AIState.ALERT
                 enemy._alert_timer = float(config.AI_ALERT_FADE)
                 if player_x is not None and player_y is not None:
@@ -509,7 +615,7 @@ class EnemyManager:
 
     def get_sprites(self) -> list[Sprite]:
         """Get all enemy sprites for rendering."""
-        return [e.to_sprite(0, 0, 0) for e in self._enemies if e.state != AIState.DEAD]
+        return [e.to_sprite(0, 0, 0) for e in self._enemies]
 
     def update(
         self,
@@ -528,17 +634,21 @@ class EnemyManager:
 
         for enemy in self._enemies:
             if enemy.state == AIState.DEAD:
-                if enemy.death_timer > 0:
-                    enemy.death_timer -= dt
                 continue
+            prev = enemy.state
 
             events = enemy.update(
                 dt, world_map, player_x, player_y, self._noises, player_crouching,
             )
 
+            if prev in _CALM_STATES and enemy.state in _ENGAGED_STATES:
+                self._emit("alerted", enemy)
+
             for evt in events:
                 if evt in ("fired", "drone_charge", "heavy_melee"):
                     dmg = enemy.get_damage_to_player(player_x, player_y)
+                    if evt == "fired":
+                        self._emit("fired", enemy, hit=dmg > 0)
                     if dmg > 0:
                         damage_events.append({
                             "damage": dmg,
@@ -547,10 +657,53 @@ class EnemyManager:
                             "y": enemy.y,
                         })
                 elif evt == "roared":
+                    self._emit("roared", enemy)
                     # Alert all enemies in range
                     self.add_noise(enemy.x, enemy.y, float(config.HEAVY_HEARING_RANGE))
+                elif evt == "charge":
+                    self._emit("charge", enemy)
 
+        self._separate(world_map, player_x, player_y)
         return damage_events
+
+    def _separate(
+        self, world_map: Sequence[Sequence[int]], player_x: float, player_y: float,
+    ) -> None:
+        """Push living enemies apart and out of the player's body (wall-resolved)."""
+        living = [e for e in self._enemies if e.is_alive]
+        radius = float(config.ENEMY_RADIUS)
+        sep = float(config.ENEMY_SEPARATION)
+        sep2 = sep * sep
+        n = len(living)
+        for i in range(n):
+            a = living[i]
+            for j in range(i + 1, n):
+                b = living[j]
+                dx, dy = b.x - a.x, b.y - a.y
+                d2 = dx * dx + dy * dy
+                if d2 >= sep2:
+                    continue
+                d = math.sqrt(d2)
+                if d < 1e-6:
+                    dx, dy, d = 1.0, 0.0, 1.0  # deterministic split
+                    push = sep * 0.5
+                else:
+                    push = (sep - d) * 0.5
+                ux, uy = dx / d, dy / d
+                a.x, a.y = resolve_movement(world_map, a.x, a.y, a.x - ux * push, a.y - uy * push, radius)
+                b.x, b.y = resolve_movement(world_map, b.x, b.y, b.x + ux * push, b.y + uy * push, radius)
+        min_d = float(config.ENEMY_PLAYER_MIN_DIST)
+        for e in living:
+            dx, dy = e.x - player_x, e.y - player_y
+            d = math.hypot(dx, dy)
+            if d >= min_d:
+                continue
+            if d < 1e-6:
+                dx, dy, d = -math.cos(e.angle), -math.sin(e.angle), 1.0
+            k = min_d / d
+            e.x, e.y = resolve_movement(
+                world_map, e.x, e.y, player_x + dx * k, player_y + dy * k, radius,
+            )
 
     def hit_enemy(
         self,
@@ -562,13 +715,21 @@ class EnemyManager:
     ) -> tuple[bool, str]:
         """Check if a hitscan hit location damages an enemy. Returns (killed, enemy_type)."""
         for enemy in self._enemies:
-            if enemy.state == AIState.DEAD:
+            if not enemy.is_alive:
                 continue
             if target_id is not None and id(enemy) != target_id:
                 continue
             dist = math.hypot(enemy.x - hit_x, enemy.y - hit_y)
             if target_id is not None or dist < max_range:
                 killed = enemy.take_damage(damage)
+                if killed:
+                    self._emit("died", enemy)
+                    if random.random() < enemy.drop_chance_ammo:
+                        self._emit("drop", enemy, item="ammo")
+                    if random.random() < enemy.drop_chance_health:
+                        self._emit("drop", enemy, item="health")
+                else:
+                    self._emit("hurt", enemy)
                 return (killed, enemy.sprite_kind)
         return (False, "")
 
