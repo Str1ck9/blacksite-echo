@@ -16,6 +16,7 @@ Public:
     weapon_surface(weapon_id)   -> pygame.Surface   | None
     muzzle_surface()            -> pygame.Surface   | None
     title_surface()             -> pygame.Surface   | None
+    prop_sprite(name)           -> (64, 64, 4) uint8 | None   (terminal/camera/vent/alarm)
 """
 
 from __future__ import annotations
@@ -139,3 +140,14 @@ def muzzle_surface() -> pygame.Surface | None:
 @functools.lru_cache(maxsize=None)
 def title_surface() -> pygame.Surface | None:
     return _load_surface(str(ASSETS / "fonts" / "title.png"))
+
+
+PROP_SPRITES = ("terminal", "camera", "camera_alert", "vent", "alarm")
+
+
+def prop_sprite(name: str) -> np.ndarray | None:
+    """Return the (W, H, 4) RGBA array for ``prop_<name>.png``, or None."""
+    if name not in PROP_SPRITES:
+        return None
+    frames = sprite_frames(f"prop_{name}")
+    return None if frames is None else frames[0]

@@ -156,6 +156,12 @@ class TerminalScreen:
         full_text = self._build_full_text(page)
         return self.char_progress >= len(full_text)
 
+    @property
+    def full_text(self) -> str:
+        """Complete text of the current page (``revealed_text`` is a prefix)."""
+        page = self.current_page
+        return "" if page is None else self._build_full_text(page)
+
     def _build_full_text(self, page: TerminalPage) -> str:
         """Combine lines and choice labels into a single string."""
         parts = list(page.lines)
@@ -628,6 +634,11 @@ class InteractableManager:
             self._vents.append(obj)
         elif isinstance(obj, AlarmPanel):
             self._alarm_panels.append(obj)
+
+    @property
+    def cameras(self) -> list[SecurityCamera]:
+        """Security cameras in the level (read-only view for rendering)."""
+        return self._cameras
 
     def add_camera(self, camera: SecurityCamera) -> None:
         self._cameras.append(camera)

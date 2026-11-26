@@ -7,6 +7,7 @@ All tunable values live here. No magic numbers in game code.
 SCREEN_WIDTH = 1024
 SCREEN_HEIGHT = 768
 FPS_CAP = 60
+RENDER_SCALE = 2              # integer divisor: internal render res = screen / RENDER_SCALE
 FULLSCREEN = False
 TITLE = "BLACKSITE: ECHO"
 

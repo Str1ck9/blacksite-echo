@@ -20,6 +20,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -605,6 +606,75 @@ def apply_save(
 
 # ── The Game ───────────────────────────────────────────────
 
+_WORD_RE = re.compile(r"\S+")
+
+
+def _solid(size: tuple[int, int], color: tuple[int, int, int]) -> pygame.Surface:
+    surf = pygame.Surface(size)
+    surf.fill(color)
+    return surf
+
+
+def set_display_mode(fullscreen: bool, headless: bool = False) -> pygame.Surface:
+    """Create the window with SCALED (+FULLSCREEN) and vsync, degrading gracefully."""
+    fs = pygame.FULLSCREEN if (fullscreen and not headless) else 0
+    attempts: list[tuple[int, int]] = []
+    if not headless:   # the dummy video driver has no renderer for SCALED/vsync
+        attempts += [(pygame.SCALED | fs, 1), (pygame.SCALED | fs, 0), (fs, 0)]
+    attempts.append((0, 0))
+    last: Exception | None = None
+    for flags, vsync in attempts:
+        try:
+            if vsync:
+                return pygame.display.set_mode(
+                    (config.SCREEN_WIDTH, config.SCREEN_HEIGHT), flags, vsync=vsync)
+            return pygame.display.set_mode(
+                (config.SCREEN_WIDTH, config.SCREEN_HEIGHT), flags)
+        except (pygame.error, TypeError) as exc:
+            last = exc
+    raise pygame.error(f"could not create display: {last}")
+
+
+def wrap_spans(text: str, measure: Any, max_width: int) -> list[tuple[int, int]]:
+    """Word-wrap *text* into ``(start, end)`` index spans of the original string.
+
+    Explicit newlines are preserved (each starts a new span). Spaces at a wrap
+    point are dropped from the spans. Words wider than *max_width* are split by
+    character. Because spans index the original text, a typewriter-revealed
+    prefix can be laid out with the full text's line breaks (no reflow).
+    """
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    for raw in text.split("\n"):
+        end_of_raw = pos + len(raw)
+        words = [(pos + m.start(), pos + m.end()) for m in _WORD_RE.finditer(raw)]
+        if not words:
+            spans.append((pos, end_of_raw))
+        else:
+            line_start = pos
+            line_end: int | None = None
+            for ws, we in words:
+                if line_end is not None and measure(text[line_start:we]) > max_width:
+                    spans.append((line_start, line_end))
+                    line_start, line_end = ws, None
+                # An over-long word is broken by character.
+                while measure(text[line_start:we]) > max_width and we - line_start > 1:
+                    c = line_start + 1
+                    while c < we - 1 and measure(text[line_start:c + 1]) <= max_width:
+                        c += 1
+                    spans.append((line_start, c))
+                    line_start = c
+                line_end = we
+            spans.append((line_start, line_end if line_end is not None else line_start))
+        pos = end_of_raw + 1
+    return spans
+
+
+def wrap_text(text: str, font: pygame.font.Font, max_width: int) -> list[str]:
+    """Word-wrap *text* to *max_width* pixels using *font* metrics."""
+    return [text[a:b] for a, b in wrap_spans(text, lambda s: font.size(s)[0], max_width)]
+
+
 class Game:
     def __init__(self, headless: bool = False) -> None:
         self.headless = headless
@@ -614,10 +684,7 @@ class Game:
         pygame.init()
 
         self.settings = Settings.load()
-        flags = pygame.FULLSCREEN if (self.settings.fullscreen and not headless) else 0
-        self.screen = pygame.display.set_mode(
-            (config.SCREEN_WIDTH, config.SCREEN_HEIGHT), flags,
-        )
+        self.screen = set_display_mode(self.settings.fullscreen, headless)
         pygame.display.set_caption(config.TITLE)
         self.clock = pygame.time.Clock()
 
@@ -711,6 +778,12 @@ class Game:
 
         # Mouse capture
         self.mouse_grabbed = False
+
+        # Cached per-frame surfaces (see _cached); minimap + terminal wrap caches.
+        self._surf_cache: dict[Any, pygame.Surface] = {}
+        self._minimap_surf: pygame.Surface | None = None
+        self._minimap_map: list[list[int]] | None = None
+        self._wrap_cache: tuple[Any, list[tuple[int, int]]] | None = None
 
         # Resolved key bindings (honour config.KEY_* instead of hardcoding).
         self.k_pause = _resolve_key(config.KEY_PAUSE, pygame.K_ESCAPE)
@@ -972,7 +1045,22 @@ class Game:
                     return False
             elif event.type == pygame.MOUSEBUTTONDOWN:
                 self._handle_mousedown(event)
+            elif event.type == pygame.WINDOWFOCUSLOST:
+                self._on_focus_lost()
         return True
+
+    def _on_focus_lost(self) -> None:
+        """Auto-pause (and release the mouse) when the window loses focus."""
+        if self.state == GameState.PLAYING:
+            self._enter_pause()
+
+    def _enter_pause(self) -> None:
+        self.state = GameState.PAUSED
+        self.menu_index = 0
+        self.menu_options = ["Resume", "Settings", "Save", "Quit to Menu"]
+        self._grab_mouse(False)
+        self._pause_audio()
+        self._sfx("menu_click")   # after pause: new sounds are not paused
 
     def _handle_keydown(self, event: pygame.event.Event) -> bool:
         k = event.key
@@ -991,12 +1079,7 @@ class Game:
             self._settings_keydown(k)
         elif st == GameState.PLAYING:
             if k == self.k_pause:
-                self.state = GameState.PAUSED
-                self.menu_index = 0
-                self.menu_options = ["Resume", "Settings", "Save", "Quit to Menu"]
-                self._grab_mouse(False)
-                self._pause_audio()
-                self._sfx("menu_click")   # after pause: new sounds are not paused
+                self._enter_pause()
             elif k == self.k_mouse_release:
                 self._grab_mouse(not self.mouse_grabbed)
             elif k == self.k_map:
@@ -1275,11 +1358,8 @@ class Game:
             s.music_vol += delta
         elif item == "Fullscreen":
             s.fullscreen = not s.fullscreen
-            flags = pygame.FULLSCREEN if (s.fullscreen and not self.headless) else 0
             try:
-                self.screen = pygame.display.set_mode(
-                    (config.SCREEN_WIDTH, config.SCREEN_HEIGHT), flags,
-                )
+                self.screen = set_display_mode(s.fullscreen, self.headless)
                 if self.renderer is not None:
                     self.renderer.screen = self.screen
             except pygame.error:
@@ -1458,6 +1538,33 @@ class Game:
             self.enemies.trigger_alarm_all(self.player.x, self.player.y)
             self._sfx("alarm", self.interactables.alarm_position())
             self._show_message("ALARM TRIGGERED")
+
+    # ─── Cached surfaces ───────────────────────────────
+
+    def _cached(self, key: Any, build: Any) -> pygame.Surface:
+        surf = self._surf_cache.get(key)
+        if surf is None:
+            surf = build()
+            self._surf_cache[key] = surf
+        return surf
+
+    def _blit_tint(self, color: tuple[int, int, int], alpha: int) -> None:
+        """Blit a cached full-screen solid colour at *alpha* (0-255)."""
+        size = self.screen.get_size()
+        tint = self._cached(("tint", color, size), lambda: _solid(size, color))
+        tint.set_alpha(max(0, min(255, alpha)))
+        self.screen.blit(tint, (0, 0))
+
+    def _scanlines(self, alpha: int) -> pygame.Surface:
+        size = self.screen.get_size()
+
+        def build() -> pygame.Surface:
+            overlay = pygame.Surface(size, pygame.SRCALPHA)
+            for y in range(0, size[1], 3):
+                pygame.draw.line(overlay, (0, 0, 0, alpha), (0, y), (size[0], y), 1)
+            return overlay
+
+        return self._cached(("scan", alpha, size), build)
 
     # ─── Transitions ───────────────────────────────────
 
@@ -1661,9 +1768,10 @@ class Game:
             except OSError:
                 pass
         elif t == "briefing":
+            # Briefings are flavour text: show them, but keep the objective.
             text = trigger.props.get("text", "")
-            self.objective_text = text or self.objective_text
-            self._show_message(text, 4.0)
+            if text:
+                self._show_message(text, 4.0)
         elif t == "checkpoint":
             tag = trigger.props.get("tag", "Checkpoint")
             self._checkpoint(str(tag))
@@ -1718,10 +1826,7 @@ class Game:
 
         # Full-screen transition overlay
         if self.transition_alpha > 0.001:
-            fade = pygame.Surface(self.screen.get_size())
-            fade.fill(C_BLACK)
-            fade.set_alpha(int(255 * min(1.0, self.transition_alpha)))
-            self.screen.blit(fade, (0, 0))
+            self._blit_tint(C_BLACK, int(255 * min(1.0, self.transition_alpha)))
 
     # -- World render --
 
@@ -1751,7 +1856,20 @@ class Game:
                     sprites.append(Sprite(x=obj.x, y=obj.y, kind="pickup", scale=0.6,
                                           tex_name="medkit"))
                 elif isinstance(obj, Terminal):
-                    sprites.append(Sprite(x=obj.x, y=obj.y, kind="prop", scale=0.6))
+                    sprites.append(Sprite(x=obj.x, y=obj.y, kind="prop", scale=0.6,
+                                          tex_name="prop_terminal"))
+                elif isinstance(obj, Vent):
+                    sprites.append(Sprite(x=obj.x, y=obj.y, kind="prop", scale=0.5,
+                                          tex_name="prop_vent"))
+                elif isinstance(obj, AlarmPanel):
+                    sprites.append(Sprite(x=obj.x, y=obj.y, kind="prop", scale=0.5,
+                                          tex_name="prop_alarm", grounded=False,
+                                          v_offset=0.1))
+            for cam in self.interactables.cameras:
+                alert = cam.detection > 0.0 and not cam.disabled
+                sprites.append(Sprite(x=cam.x, y=cam.y, kind="prop", scale=0.4,
+                                      tex_name="prop_camera_alert" if alert else "prop_camera",
+                                      grounded=False, v_offset=0.3))
         draw_sprites(self.renderer.frame, sprites, self.player.camera,
                      self.renderer.zbuffer,
                      horizon_shift=int(self.renderer.horizon_shift),
@@ -1776,9 +1894,13 @@ class Game:
         self.hud.draw(self.screen, self.hud_state, extra_text=extra)
 
         # Objective (top-right)
-        obj_surf = self.font_sm.render(self.objective_text, True, C_AMBER)
-        self.screen.blit(obj_surf,
-                         (config.SCREEN_WIDTH - obj_surf.get_width() - 20, 18))
+        # Wrapped into the right-hand column so it never reaches the health bar.
+        obj_y = 18
+        for line in wrap_text(self.objective_text, self.font_sm, 400):
+            obj_surf = self.font_sm.render(line, True, C_AMBER)
+            self.screen.blit(obj_surf,
+                             (config.SCREEN_WIDTH - obj_surf.get_width() - 20, obj_y))
+            obj_y += obj_surf.get_height() + 2
 
         # Self-destruct timer (top-center)
         if self.self_destruct_remaining is not None:
@@ -1786,23 +1908,25 @@ class Game:
             mins, secs = divmod(int(math.ceil(rem)), 60)
             colour = C_RED if rem < 60.0 else C_AMBER
             t_surf = self.font_lg.render(f"SELF DESTRUCT {mins:02d}:{secs:02d}", True, colour)
-            self.screen.blit(t_surf, ((config.SCREEN_WIDTH - t_surf.get_width()) // 2, 14))
+            self.screen.blit(t_surf, ((config.SCREEN_WIDTH - t_surf.get_width()) // 2, 90))
 
         # Camera detection warning
         if self.interactables is not None and self.interactables.camera_detection > 0.0:
             pct = int(self.interactables.camera_detection * 100)
             w_surf = self.font_sm.render(f"CAMERA DETECTING {pct}%", True, C_RED)
-            y = 80 if self.self_destruct_remaining is not None else 20
+            y = 150 if self.self_destruct_remaining is not None else 90
             self.screen.blit(w_surf, ((config.SCREEN_WIDTH - w_surf.get_width()) // 2, y))
 
         # HUD messages (center-bottom)
         if self.hud_message_time > 0 and self.hud_message:
-            msg_surf = self.font_md.render(self.hud_message, True, C_GREEN)
-            self.screen.blit(
-                msg_surf,
-                ((config.SCREEN_WIDTH - msg_surf.get_width()) // 2,
-                 config.SCREEN_HEIGHT - 120),
-            )
+            lines = wrap_text(self.hud_message, self.font_md, config.SCREEN_WIDTH - 120)
+            line_h = self.font_md.get_linesize()
+            y = config.SCREEN_HEIGHT - 120 - (len(lines) - 1) * line_h
+            for line in lines:
+                msg_surf = self.font_md.render(line, True, C_GREEN)
+                self.screen.blit(msg_surf,
+                                 ((config.SCREEN_WIDTH - msg_surf.get_width()) // 2, y))
+                y += line_h
 
         # Text-mode mini map
         if self.show_map:
@@ -1812,9 +1936,7 @@ class Game:
         # _draw_weapon provides the localized flash).
         if self.muzzle_flash_time > 0:
             alpha = int(70 * (self.muzzle_flash_time / 0.06))
-            flash = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
-            flash.fill((255, 220, 140, alpha))
-            self.screen.blit(flash, (0, 0))
+            self._blit_tint((255, 220, 140), alpha)
 
         # Damage flash (red vignette)
         if self.damage_flash_time > 0:
@@ -1851,10 +1973,10 @@ class Game:
         scale = config.SCREEN_HEIGHT / 320.0
         sw = int(surf.get_width() * scale)
         sh = int(surf.get_height() * scale)
-        try:
-            scaled = pygame.transform.smoothscale(surf, (sw, sh))
-        except (pygame.error, ValueError):
-            scaled = pygame.transform.scale(surf, (sw, sh))
+        # Nearest-neighbour keeps the pixel art crisp; cached per weapon.
+        scaled = self._cached(
+            ("vm", str(weapon.get("id", "")), sw, sh),
+            lambda: pygame.transform.scale(surf, (sw, sh)))
 
         cam = self.player.camera
         # Idle/walk sway from the camera bob phase.
@@ -1875,15 +1997,15 @@ class Game:
         if self.muzzle_flash_time > 0:
             flash = assets.muzzle_surface()
             if flash is not None:
-                fscale = (self.muzzle_flash_time / 0.06)
-                fw = int(flash.get_width() * scale * (0.8 + 0.4 * fscale))
-                fh = int(flash.get_height() * scale * (0.8 + 0.4 * fscale))
+                fscale = min(1.0, self.muzzle_flash_time / 0.06)
+                step = max(1, min(4, math.ceil(fscale * 4)))   # 4 discrete sizes
+                fw = int(flash.get_width() * scale * (0.8 + 0.4 * step / 4))
+                fh = int(flash.get_height() * scale * (0.8 + 0.4 * step / 4))
                 if fw > 0 and fh > 0:
-                    try:
-                        fsurf = pygame.transform.smoothscale(flash, (fw, fh))
-                    except (pygame.error, ValueError):
-                        fsurf = pygame.transform.scale(flash, (fw, fh))
-                    fsurf.set_alpha(int(255 * min(1.0, fscale)))
+                    fsurf = self._cached(
+                        ("flash", step, fw, fh),
+                        lambda: pygame.transform.scale(flash, (fw, fh)))
+                    fsurf.set_alpha(int(255 * fscale))
                     fx = base_x + sw // 2 - fw // 2
                     fy = base_y - fh // 3
                     self.screen.blit(fsurf, (fx, fy))
@@ -1927,23 +2049,34 @@ class Game:
         return obj.get_interact_prompt()
 
     def _draw_damage_flash(self) -> None:
-        """Red vignette around edges when hit."""
-        t = self.damage_flash_time / 0.35
-        overlay = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
-        # Draw a border ring in red with alpha
-        alpha = int(200 * t)
-        edge_w = 80
+        """Red vignette around edges when hit (prebuilt once, alpha per frame)."""
+        t = max(0.0, min(1.0, self.damage_flash_time / 0.35))
         w, h = self.screen.get_size()
-        # top + bottom
-        for i in range(edge_w):
-            a = int(alpha * (1 - i / edge_w))
-            pygame.draw.rect(overlay, (200, 30, 30, a), (0, i, w, 1))
-            pygame.draw.rect(overlay, (200, 30, 30, a), (0, h - i - 1, w, 1))
-        for i in range(edge_w):
-            a = int(alpha * (1 - i / edge_w))
-            pygame.draw.rect(overlay, (200, 30, 30, a), (i, 0, 1, h))
-            pygame.draw.rect(overlay, (200, 30, 30, a), (w - i - 1, 0, 1, h))
-        self.screen.blit(overlay, (0, 0))
+        edge_w = 80
+        levels = 8
+        level = max(1, min(levels, math.ceil(t * levels)))
+
+        def build() -> pygame.Surface:
+            xs = np.arange(w)
+            ys = np.arange(h)
+            dx = np.minimum(xs, w - 1 - xs)[:, None]
+            dy = np.minimum(ys, h - 1 - ys)[None, :]
+            d = np.minimum(dx, dy)
+            a = np.clip(1.0 - d / edge_w, 0.0, 1.0) * (200.0 * level / levels)
+            surf = pygame.Surface((w, h), pygame.SRCALPHA)
+            surf.fill((200, 30, 30, 0))
+            pygame.surfarray.pixels_alpha(surf)[:] = a.astype(np.uint8)
+            return surf
+
+        # Prebuilt per quantised intensity (per-pixel alpha only: the fast blit
+        # path); only the four border strips are blitted.
+        vignette = self._cached(("vignette", level, w, h), build)
+        ew = min(edge_w, w // 2, h // 2)
+        blit = self.screen.blit
+        blit(vignette, (0, 0), (0, 0, w, ew))
+        blit(vignette, (0, h - ew), (0, h - ew, w, ew))
+        blit(vignette, (0, ew), (0, ew, ew, h - 2 * ew))
+        blit(vignette, (w - ew, ew), (w - ew, ew, ew, h - 2 * ew))
 
     def _draw_hit_indicator(self) -> None:
         """Red wedge around the crosshair pointing toward the last attacker.
@@ -1972,10 +2105,19 @@ class Game:
                 py - ty * size * 0.4 + ny * size * 0.7)
         right = (px - tx * size * 0.4 - nx * size * 0.7,
                  py - ty * size * 0.4 - ny * size * 0.7)
-        overlay = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
-        pygame.draw.polygon(overlay, (230, 40, 40, alpha), [tip, left, right])
-        pygame.draw.polygon(overlay, (255, 160, 160, alpha), [tip, left, right], 2)
-        self.screen.blit(overlay, (0, 0))
+        # Draw into a small cached scratch surface covering the arrow only.
+        pts = [tip, left, right]
+        bx = int(min(p[0] for p in pts)) - 3
+        by = int(min(p[1] for p in pts)) - 3
+        bw = int(max(p[0] for p in pts)) + 3 - bx
+        bh = int(max(p[1] for p in pts)) + 3 - by
+        overlay = self._cached(("hit", 128, 128), lambda: pygame.Surface((128, 128), pygame.SRCALPHA))
+        if bw <= 128 and bh <= 128:
+            overlay.fill((0, 0, 0, 0))
+            local = [(p[0] - bx, p[1] - by) for p in pts]
+            pygame.draw.polygon(overlay, (230, 40, 40, alpha), local)
+            pygame.draw.polygon(overlay, (255, 160, 160, alpha), local, 2)
+            self.screen.blit(overlay, (bx, by), (0, 0, bw, bh))
 
     def _draw_world_dim(self) -> None:
         """Draw the last world frame dimmed (for game-over/level-complete)."""
@@ -1988,9 +2130,7 @@ class Game:
                 self.screen.fill(C_BLACK)
         else:
             self.screen.fill(C_BLACK)
-        dim = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
-        dim.fill((0, 0, 0, 180))
-        self.screen.blit(dim, (0, 0))
+        self._blit_tint(C_BLACK, 180)
 
     # ── Minimap (text mode) ────────────────────────────
 
@@ -2007,16 +2147,19 @@ class Game:
         pad = 20
         x0 = pad
         y0 = config.SCREEN_HEIGHT - h * cell - pad
-        bg = pygame.Surface((w * cell + 8, h * cell + 8), pygame.SRCALPHA)
-        bg.fill((0, 0, 0, 180))
-        self.screen.blit(bg, (x0 - 4, y0 - 4))
-        for row in range(h):
-            for col in range(w):
-                v = self.world_map[row][col]
-                color = (30, 60, 40) if v == 0 else (100, 180, 120)
-                pygame.draw.rect(self.screen, color,
-                                 (x0 + col * cell, y0 + row * cell,
-                                  cell - 1, cell - 1))
+        if self._minimap_surf is None or self._minimap_map != self.world_map:
+            # Rebuild only when the map changed (doors open/close).
+            bg = pygame.Surface((w * cell + 8, h * cell + 8), pygame.SRCALPHA)
+            bg.fill((0, 0, 0, 180))
+            for row in range(h):
+                for col in range(w):
+                    v = self.world_map[row][col]
+                    color = (30, 60, 40) if v == 0 else (100, 180, 120)
+                    pygame.draw.rect(bg, color,
+                                     (4 + col * cell, 4 + row * cell, cell - 1, cell - 1))
+            self._minimap_surf = bg
+            self._minimap_map = [list(r) for r in self.world_map]
+        self.screen.blit(self._minimap_surf, (x0 - 4, y0 - 4))
         # Player dot
         px = int(x0 + self.player.x * cell)
         py = int(y0 + self.player.y * cell)
@@ -2027,11 +2170,7 @@ class Game:
     def _draw_menu_background(self) -> None:
         self.screen.fill(C_MENU_BG)
         # Scanlines
-        line_color = (0, 0, 0, 100)
-        overlay = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
-        for y in range(0, config.SCREEN_HEIGHT, 3):
-            pygame.draw.line(overlay, line_color, (0, y), (config.SCREEN_WIDTH, y), 1)
-        self.screen.blit(overlay, (0, 0))
+        self.screen.blit(self._scanlines(100), (0, 0))
 
     def _draw_main_menu(self) -> None:
         self._draw_menu_background()
@@ -2040,10 +2179,8 @@ class Game:
             scale = min(2.0, (config.SCREEN_WIDTH * 0.7) / title_img.get_width())
             tw = int(title_img.get_width() * scale)
             th = int(title_img.get_height() * scale)
-            try:
-                scaled = pygame.transform.smoothscale(title_img, (tw, th))
-            except (pygame.error, ValueError):
-                scaled = pygame.transform.scale(title_img, (tw, th))
+            scaled = self._cached(("title", tw, th),
+                                  lambda: pygame.transform.scale(title_img, (tw, th)))
             self.screen.blit(scaled, ((config.SCREEN_WIDTH - tw) // 2, 100))
         else:
             title = self.font_xl.render("BLACKSITE: ECHO", True, C_GREEN)
@@ -2122,9 +2259,7 @@ class Game:
     # ── Pause overlay ──────────────────────────────────
 
     def _draw_pause_overlay(self) -> None:
-        overlay = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
-        overlay.fill((0, 0, 0, 160))
-        self.screen.blit(overlay, (0, 0))
+        self._blit_tint(C_BLACK, 160)
 
         title = self.font_lg.render("PAUSED", True, C_GREEN)
         self.screen.blit(title,
@@ -2155,11 +2290,20 @@ class Game:
         pygame.draw.rect(surf, C_GREEN, (0, 0, w, h), 3)
         self.screen.blit(surf, (pad, pad))
 
-        text = screen_data.revealed_text
-        # Render line by line
-        lines = text.split("\n")
+        # Wrap the FULL page text once (cached) and reveal by character count,
+        # so lines never reflow while the typewriter effect runs.
+        full = screen_data.full_text
+        text_w = w - 60
+        key = (full, text_w)
+        if self._wrap_cache is None or self._wrap_cache[0] != key:
+            self._wrap_cache = (key, wrap_spans(
+                full, lambda s: self.font_md.size(s)[0], text_w))
+        shown = len(screen_data.revealed_text)
         y = pad + 30
-        for line in lines:
+        for a, b in self._wrap_cache[1]:
+            if a > shown:
+                break
+            line = full[a:min(b, shown)]
             line_surf = self.font_md.render(line, True, C_GREEN)
             self.screen.blit(line_surf, (pad + 30, y))
             y += line_surf.get_height() + 4
@@ -2242,11 +2386,7 @@ class Game:
                              ((config.SCREEN_WIDTH - surf.get_width()) // 2, y))
             y += surf.get_height() + 12
         # Scanline overlay
-        overlay = pygame.Surface(self.screen.get_size(), pygame.SRCALPHA)
-        for yy in range(0, config.SCREEN_HEIGHT, 3):
-            pygame.draw.line(overlay, (0, 0, 0, 90), (0, yy),
-                             (config.SCREEN_WIDTH, yy), 1)
-        self.screen.blit(overlay, (0, 0))
+        self.screen.blit(self._scanlines(90), (0, 0))
 
 
 # ── Entry point ────────────────────────────────────────────
