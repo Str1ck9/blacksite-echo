@@ -15,7 +15,6 @@ from pathlib import Path
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 
-import numpy as np  # noqa: E402
 import pygame  # noqa: E402
 
 OUT_DIR = Path(__file__).resolve().parent.parent / "assets" / "sprites"

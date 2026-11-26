@@ -16,13 +16,11 @@ RENDER_DISTANCE = 32          # grid cells
 WALL_HEIGHT = 64              # texels (texture height in pixels)
 WALL_WORLD_HEIGHT = 1.0       # physical wall height in grid-world units
 FOV = 60                      # degrees
-NUM_RAYS = SCREEN_WIDTH       # one ray per column
 
 # ── Fog & Lighting ───────────────────────────────────────
 FOG_COLOR = (10, 15, 30)      # dark blue-gray
 FOG_START = 8                 # grid cells where fog begins
 FOG_FULL = 24                 # grid cells where fog is opaque
-AMBIENT_LIGHT = 0.3           # base light level
 
 # ── Player ──────────────────────────────────────────────
 PLAYER_MOVE_SPEED = 3.0       # grid cells per second
@@ -40,8 +38,9 @@ HEAD_BOB_AMPLITUDE = 0.02
 HEAD_BOB_FREQ = 8.0
 
 # ── Weapons ──────────────────────────────────────────────
-WEAPON_SLOTS = 4
-
+WEAPON_SWITCH_COOLDOWN = 0.3  # seconds before another switch is accepted
+WEAPON_HIT_RADIUS = 0.4       # grid cells: ray-vs-enemy hit radius
+ENEMY_HIT_MAX_RANGE = 0.8     # grid cells: max distance from a hit point to the enemy it damages
 # Weapon 1: Wrench (melee)
 WRENCH_DAMAGE = 25
 WRENCH_RANGE = 1.2            # grid cells
@@ -81,7 +80,6 @@ SMG_RELOAD_TIME = 2.0
 SMG_SPREAD = 1.5
 SMG_RECOIL = 0.3
 SMG_NOISE = 35
-SMG_SUPPRESSED_NOISE = 5      # with suppressor
 
 # Damage multipliers
 DMG_HEADSHOT = 3.0
@@ -138,7 +136,17 @@ HEAVY_CHARGE_MAX_DIST = 8.0
 
 # ── Interaction ──────────────────────────────────────────
 INTERACT_RANGE = 1.5           # grid cells
+PICKUP_RADIUS = 0.6            # grid cells: floor pickups auto-collect within this
 TERMINAL_TEXT_SPEED = 0.03     # seconds per character
+
+# ── Feedback (screen shake / flashes) ───────────────────
+SHAKE_MELEE = (0.08, 1.5)        # (duration s, magnitude px)
+SHAKE_FIRE = (0.15, 4.0)
+SHAKE_HURT = (0.2, 5.0)
+SHAKE_EXPLOSION = (1.0, 12.0)
+MUZZLE_FLASH_TIME = 0.06         # seconds
+DAMAGE_FLASH_TIME = 0.35
+HIT_INDICATOR_TIME = 1.2
 
 # ── Keys ─────────────────────────────────────────────────
 KEY_FORWARD = "w"

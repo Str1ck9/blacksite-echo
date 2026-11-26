@@ -16,7 +16,7 @@ import pygame
 import main
 from engine.camera import Camera
 from engine.sprites import Sprite, draw_sprites
-from game.enemies import Enemy, EnemyManager, EnemyType, AIState
+from game.enemies import AIState, Enemy, EnemyManager, EnemyType
 from game.player import Player
 from game.weapons import WeaponState
 
@@ -126,7 +126,7 @@ class GameplayContractTests(unittest.TestCase):
         door = manager.get_door("security")
         self.assertIsNotNone(door)
         door.state = main.DoorState.OPEN
-        door._update_map(world, remove=True)
+        door.apply_to_map(world)
         state = manager.serialize_state()
 
         restored_world = [row[:] for row in level.grid]

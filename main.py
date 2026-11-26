@@ -1,30 +1,29 @@
 """
 BLACKSITE: ECHO — Main Entry Point
 
-Full game integration: main menu, settings, gameplay, pause, terminal,
-game-over, level-complete, cutscenes, and save/load.
+Owns the Game coordinator: the state machine, input handling and per-frame
+update. Everything else lives in sub-packages:
+
+    game/save.py      paths, settings, save / load / apply
+    game/session.py   level loading, level -> interactables / enemies bridge
+    game/state.py     GameState enum
+    ui/               menus, overlays, world view, text and particle helpers
 
 Run:
-    python main.py            # normal windowed run
-    python main.py --headless # smoke test (no window)
-
-Delegates heavy logic to engine/ and game/ modules. This file is the state
-machine + input glue + polish (screen shake, muzzle flash, damage flash,
-particles, objective HUD, transitions).
+    python main.py                               # normal windowed run
+    python main.py --headless --frames 60        # smoke test (menu only)
+    python main.py --headless --autostart --frames 120   # smoke test (gameplay)
 """
 
 from __future__ import annotations
 
 import argparse
-import json
+import logging
 import math
 import os
 import random
-import re
 import sys
 import time
-from dataclasses import dataclass
-from enum import Enum, auto
 from pathlib import Path
 from typing import Any
 
@@ -33,26 +32,16 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import pygame  # noqa: E402
 import numpy as np  # noqa: E402
+import pygame  # noqa: E402
 
 import config  # noqa: E402
-from engine import assets  # noqa: E402
-from engine.renderer import MAP, Renderer  # noqa: E402
-from engine.sprites import Sprite, draw_sprites  # noqa: E402
 from engine.hud import HUD, HUDState  # noqa: E402
-from game.player import Player  # noqa: E402
-from game.weapons import WEAPON_DEFS, WeaponState  # noqa: E402
-from game.enemies import (  # noqa: E402
-    AIState,
-    Enemy,
-    EnemyManager,
-    EnemyType,
-    create_level1_enemies,
-)
-from game.physics import check_collision  # noqa: E402
+from engine.renderer import Renderer  # noqa: E402
+from game.audio import AudioManager  # noqa: E402
+from game.bindings import resolve_key as _resolve_key  # noqa: E402
+from game.enemies import Enemy, EnemyManager, EnemyType  # noqa: E402
 from game.interact import (  # noqa: E402
-    AlarmPanel,
     AmmoPickup,
     Door,
     DoorState,
@@ -60,623 +49,51 @@ from game.interact import (  # noqa: E402
     HealthStation,
     InteractableManager,
     Keycard,
-    SecurityCamera,
     Terminal,
-    Vent,
+    TerminalScreen,
     WeaponPickup,
-    make_lore_terminal,
-    make_power_routing_terminal,
 )
-from game.audio import AudioManager  # noqa: E402
-from level.map import LevelEntity, LevelTrigger, MapData, load_map  # noqa: E402
+from game.player import Player  # noqa: E402
+from game.save import (  # noqa: E402
+    Settings,
+    apply_save,
+    delete_save,
+    has_save,
+    load_save,
+    save_game,
+)
+from game.save import (
+    save_path as _save_path,
+)
+from game.session import build_enemies, build_interactables, load_level  # noqa: E402
+from game.state import GameState  # noqa: E402
+from game.weapons import WEAPON_DEFS, WeaponState  # noqa: E402
+from level.map import LevelTrigger, MapData  # noqa: E402
+from ui import menus, overlays, world_view  # noqa: E402
+from ui.cache import UICache  # noqa: E402
+from ui.particles import ParticleSystem  # noqa: E402
+from ui.text import wrap_spans, wrap_text  # noqa: E402
+from ui.theme import C_BLACK, make_fonts, set_display_mode  # noqa: E402
 
+# Re-exported so existing imports (and tests) of main.<name> keep working.
+__all__ = [
+    "Game", "GameState", "DoorState", "Door", "Settings", "apply_save",
+    "build_enemies", "build_interactables", "load_level", "load_save",
+    "save_game", "wrap_spans", "wrap_text", "main",
+]
 
-# ── Input binding resolution ───────────────────────────────
-
-from game.bindings import resolve_key as _resolve_key  # noqa: E402
+logger = logging.getLogger("blacksite")
 
 SELF_DESTRUCT_SECONDS = 300.0
 FRAGMENTS_REQUIRED = 3
 
-
-# ── Game State Machine ─────────────────────────────────────
-
-class GameState(Enum):
-    MAIN_MENU = auto()
-    PLAYING = auto()
-    PAUSED = auto()
-    GAME_OVER = auto()
-    LEVEL_COMPLETE = auto()
-    TERMINAL = auto()
-    CUTSCENE = auto()
-    LOADING = auto()
-    SETTINGS = auto()
-
-
-# ── Colours ────────────────────────────────────────────────
-
-C_BLACK = (0, 0, 0)
-C_MENU_BG = (6, 10, 12)
-C_GREEN = (60, 220, 90)
-C_GREEN_DIM = (30, 110, 45)
-C_AMBER = (230, 200, 90)
-C_AMBER_DIM = (110, 90, 30)
-C_RED = (230, 60, 60)
-C_WHITE = (220, 240, 255)
-C_HUD = (140, 180, 200)
-
-
-# ── Save file location ─────────────────────────────────────
-
-_DATA_DIR_CACHE: dict[str, Path] = {}
-
-
-def _resolve_data_dir() -> Path:
-    """Resolve (and create) the data directory once; cached per env override."""
-    override = os.environ.get("BLACKSITE_DATA_DIR", "")
-    cached = _DATA_DIR_CACHE.get(override)
-    if cached is not None:
-        return cached
-    if override:
-        base = Path(override).expanduser()
-    elif sys.platform == "darwin":
-        base = Path.home() / "Library" / "Application Support" / "blacksite-echo"
-    elif sys.platform.startswith("win"):
-        base = Path(os.environ.get("APPDATA", Path.home())) / "blacksite-echo"
-    else:
-        base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "blacksite-echo"
-    try:
-        base.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        print(f"[Save] Cannot create data dir {base}: {e}")
-    _DATA_DIR_CACHE[override] = base
-    return base
-
-
-def _save_path() -> Path:
-    """Cross-platform save location (honours BLACKSITE_DATA_DIR)."""
-    return _resolve_data_dir() / "save.json"
-
-
-def _settings_path() -> Path:
-    return _save_path().with_name("settings.json")
-
-
-def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    temp.replace(path)
-
-
-def has_save() -> bool:
-    return _save_path().is_file()
-
-
-# ── Settings persistence ───────────────────────────────────
-
-@dataclass
-class Settings:
-    mouse_sens: float = float(config.PLAYER_MOUSE_SENS)
-    master_vol: float = float(config.MASTER_VOLUME)
-    sfx_vol: float = float(config.SFX_VOLUME)
-    music_vol: float = float(config.MUSIC_VOLUME)
-    fullscreen: bool = bool(config.FULLSCREEN)
-
-    def clamp(self) -> None:
-        def number(value: Any, fallback: float) -> float:
-            try:
-                parsed = float(value)
-                return parsed if math.isfinite(parsed) else fallback
-            except (TypeError, ValueError):
-                return fallback
-
-        self.mouse_sens = max(0.05, min(1.0, number(self.mouse_sens, config.PLAYER_MOUSE_SENS)))
-        self.master_vol = max(0.0, min(1.0, number(self.master_vol, config.MASTER_VOLUME)))
-        self.sfx_vol = max(0.0, min(1.0, number(self.sfx_vol, config.SFX_VOLUME)))
-        self.music_vol = max(0.0, min(1.0, number(self.music_vol, config.MUSIC_VOLUME)))
-        self.fullscreen = bool(self.fullscreen)
-
-    @classmethod
-    def load(cls) -> "Settings":
-        settings = cls()
-        try:
-            data = json.loads(_settings_path().read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                for name in ("mouse_sens", "master_vol", "sfx_vol", "music_vol", "fullscreen"):
-                    if name in data:
-                        setattr(settings, name, data[name])
-        except (OSError, json.JSONDecodeError, TypeError, ValueError):
-            pass
-        settings.clamp()
-        return settings
-
-    def save(self) -> None:
-        try:
-            _write_json_atomic(_settings_path(), {
-                "mouse_sens": self.mouse_sens,
-                "master_vol": self.master_vol,
-                "sfx_vol": self.sfx_vol,
-                "music_vol": self.music_vol,
-                "fullscreen": self.fullscreen,
-            })
-        except OSError as e:
-            print(f"[Settings] Failed: {e}")
-
-
-# ── Particle system ────────────────────────────────────────
-
-@dataclass
-class Particle:
-    x: float          # screen pixels
-    y: float
-    vx: float
-    vy: float
-    life: float
-    max_life: float
-    color: tuple[int, int, int]
-    size: int = 3
-
-
-class ParticleSystem:
-    def __init__(self) -> None:
-        self.particles: list[Particle] = []
-
-    def emit(self, x: float, y: float, count: int, color: tuple[int, int, int],
-             speed: float = 200.0, life: float = 0.6, size: int = 3) -> None:
-        for _ in range(count):
-            angle = random.random() * math.tau
-            v = random.uniform(0.4, 1.0) * speed
-            self.particles.append(Particle(
-                x=x, y=y,
-                vx=math.cos(angle) * v,
-                vy=math.sin(angle) * v,
-                life=life,
-                max_life=life,
-                color=color,
-                size=size,
-            ))
-
-    def update(self, dt: float) -> None:
-        gravity = 500.0
-        alive: list[Particle] = []
-        for p in self.particles:
-            p.life -= dt
-            if p.life <= 0:
-                continue
-            p.x += p.vx * dt
-            p.y += p.vy * dt
-            p.vy += gravity * dt
-            p.vx *= 0.98
-            alive.append(p)
-        self.particles = alive
-
-    def draw(self, screen: pygame.Surface) -> None:
-        for p in self.particles:
-            t = max(0.0, p.life / p.max_life)
-            r = int(p.color[0] * t)
-            g = int(p.color[1] * t)
-            b = int(p.color[2] * t)
-            pygame.draw.rect(
-                screen, (r, g, b),
-                (int(p.x), int(p.y), p.size, p.size),
-            )
-
-
-# ── Level utilities ────────────────────────────────────────
-
-def _build_fallback_map() -> MapData:
-    """Build a small self-contained level when level1.json is missing."""
-    grid = [row[:] for row in MAP]
-
-    entities: list[LevelEntity] = []
-    triggers: list[LevelTrigger] = []
-    # Place a health station, a keycard, a terminal, and an extraction trigger.
-    entities.append(LevelEntity("keycard", 5.5, 5.5, {"color": "blue"}))
-    entities.append(LevelEntity("terminal", 6.0, 2.0,
-                                {"kind": "power_routing"}))
-    entities.append(LevelEntity("health_station", 1.5, 6.5, {}))
-    triggers.append(LevelTrigger(
-        type="extraction", x=6.5, y=6.5, radius=0.9, props={},
-    ))
-    triggers.append(LevelTrigger(
-        type="briefing", x=3.5, y=3.5, radius=1.5,
-        props={"text": "OBJECTIVE: Locate the extraction point."},
-    ))
-
-    return MapData(
-        name="Fallback Test Cell",
-        width=len(grid[0]),
-        height=len(grid),
-        grid=grid,
-        entities=entities,
-        triggers=triggers,
-        player_spawn=(3.5, 3.5),
-        player_angle=20.0,
-    )
-
-
-def _find_level_file() -> Path | None:
-    for candidate in (
-        ROOT / "level" / "level1.json",
-        ROOT / "assets" / "level1.json",
-        ROOT / "level1.json",
-    ):
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def load_level() -> MapData:
-    """Load level1 from disk if present, otherwise use fallback."""
-    path = _find_level_file()
-    if path is None:
-        print("[Level] No level1.json found — using fallback map.")
-        return _build_fallback_map()
-    try:
-        print(f"[Level] Loading {path}")
-        return load_map(str(path))
-    except Exception as e:
-        print(f"[Level] Failed to load {path}: {e} — using fallback.")
-        return _build_fallback_map()
-
-
-# ── Level → interactables/enemies bridge ───────────────────
-
-def build_interactables(
-    level: MapData,
-    world_map: list[list[int]] | None = None,
-) -> InteractableManager:
-    mgr = InteractableManager()
-    for ent in level.entities:
-        t = ent.type
-        if t == "keycard":
-            mgr.add_object(Keycard(x=ent.x, y=ent.y,
-                                   color=ent.props.get("color", "blue")))
-        elif t == "weapon_pickup":
-            mgr.add_object(WeaponPickup(x=ent.x, y=ent.y,
-                                        weapon_id=str(ent.props.get("weapon_id", "pistol"))))
-        elif t == "ammo_pickup":
-            mgr.add_object(AmmoPickup(x=ent.x, y=ent.y,
-                                      weapon_slot=ent.props.get("weapon_slot"),
-                                      rounds=int(ent.props.get("rounds", 30))))
-        elif t == "terminal":
-            script = str(ent.props.get("script", ""))
-            kind = ent.props.get("kind", "")
-            if not kind and script in {"terminal_electrical_hack", "terminal_power_route"}:
-                kind = "power_routing"
-            term = (make_power_routing_terminal() if kind == "power_routing"
-                    else make_lore_terminal(ent.props.get("text", "Signal lost.\nStay alert.")))
-            term.x = ent.x
-            term.y = ent.y
-            term.script = script
-            mgr.add_object(term, ent.props.get("id"))
-        elif t == "door":
-            cell_x, cell_y = int(ent.x), int(ent.y)
-            closed_value = 99
-            if world_map and 0 <= cell_y < len(world_map) and 0 <= cell_x < len(world_map[0]):
-                closed_value = world_map[cell_y][cell_x]
-            door = Door(
-                # Door authored coordinates identify a map cell; interact at
-                # the cell centre while retaining int(x/y) for map mutation.
-                x=ent.x + 0.5, y=ent.y + 0.5,
-                orientation=ent.props.get("orientation", "vertical"),
-                state=DoorState[ent.props.get("state", "CLOSED").upper()],
-                required_keycard=ent.props.get("required_keycard"),
-                closed_cell_value=closed_value,
-            )
-            mgr.add_object(door, ent.props.get("id"))
-            if door.state is DoorState.OPEN and world_map is not None:
-                door._update_map(world_map, remove=True)
-        elif t == "health_station":
-            mgr.add_object(HealthStation(x=ent.x, y=ent.y))
-        elif t == "vent":
-            mgr.add_object(Vent(
-                x=ent.x, y=ent.y,
-                exit_x=float(ent.props.get("exit_x", ent.x)),
-                exit_y=float(ent.props.get("exit_y", ent.y)),
-            ))
-        elif t == "alarm_panel":
-            mgr.add_object(AlarmPanel(x=ent.x, y=ent.y))
-        elif t == "camera":
-            mgr.add_camera(SecurityCamera(
-                x=ent.x,
-                y=ent.y,
-                angle=math.radians(float(ent.props.get("angle", 0.0))),
-            ))
-
-    # Link nearby authored terminals to locked doors.  Content can later use
-    # explicit IDs, but proximity keeps the existing level data functional.
-    terminals = [o for o in mgr.objects if isinstance(o, Terminal)]
-    doors = [o for o in mgr.objects if isinstance(o, Door)]
-    for terminal in terminals:
-        for door in doors:
-            if math.hypot(terminal.x - door.x, terminal.y - door.y) <= 2.5:
-                door.linked_terminal = terminal
-    return mgr
-
-
-def build_enemies(level: MapData) -> EnemyManager:
-    enemies: list[Enemy] = []
-    for ent in level.entities:
-        if ent.type not in ("drone", "guard", "heavy", "enemy"):
-            continue
-        etype_str = ent.type if ent.type != "enemy" else ent.props.get("kind", "drone")
-        try:
-            etype = EnemyType[etype_str.upper()]
-        except KeyError:
-            continue
-        patrol: list[tuple[float, float]] = []
-        for point in ent.props.get("patrol", ent.props.get("patrol_waypoints", [])):
-            if isinstance(point, (list, tuple)) and len(point) == 2:
-                patrol.append((float(point[0]) + 0.5, float(point[1]) + 0.5))
-        enemies.append(Enemy(etype=etype, x=ent.x, y=ent.y, patrol_waypoints=patrol))
-    if not enemies:
-        # Fallback: use built-in level 1 layout but clamp to map bounds.
-        map_w = len(level.grid[0]) if level.grid else 0
-        map_h = len(level.grid) if level.grid else 0
-        for e in create_level1_enemies():
-            if 0 < e.x < map_w and 0 < e.y < map_h:
-                enemies.append(e)
-    return EnemyManager(enemies)
-
-
-# ── Save/Load ──────────────────────────────────────────────
-
-def save_game(
-    player: Player,
-    weapons: WeaponState,
-    enemies: EnemyManager,
-    interactables: InteractableManager,
-    triggers_fired: set[int],
-    stats: dict[str, Any],
-    level_name: str,
-) -> None:
-    payload = {
-        "version": 1,
-        "level_name": level_name,
-        "player": {
-            "x": player.x,
-            "y": player.y,
-            "angle": player.camera.angle,
-            "health": player.health,
-            "stamina": player.stamina,
-            "inventory": list(player._inventory),
-        },
-        "weapons": {
-            "current": weapons.current_index,
-            "unlocked": sorted(weapons.unlocked_slots),
-            "mag": [weapons.mag_ammo_for_slot(i) for i in range(len(WEAPON_DEFS))],
-            "reserve": [weapons.reserve_ammo_for_slot(i) for i in range(len(WEAPON_DEFS))],
-        },
-        "enemies": [
-            {"etype": e.etype.name, "x": e.x, "y": e.y,
-             "health": e.health, "state": e.state.name}
-            for e in enemies.all_enemies
-        ],
-        "interactables": interactables.serialize_state(),
-        "triggers_fired": sorted(triggers_fired),
-        "stats": dict(stats),
-        "saved_at": time.time(),
-    }
-    try:
-        _write_json_atomic(_save_path(), payload)
-        print(f"[Save] Wrote {_save_path()}")
-    except OSError as e:
-        print(f"[Save] Failed: {e}")
-
-
-def load_save() -> dict[str, Any] | None:
-    if not has_save():
-        return None
-    try:
-        data = json.loads(_save_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        print(f"[Save] Load failed: {e}")
-        return None
-    if not isinstance(data, dict):
-        print("[Save] Load failed: top-level value is not an object")
-        return None
-    if data.get("version") != 1:
-        print(f"[Save] Unsupported save version: {data.get('version')!r}")
-        return None
-    for key in ("player", "weapons"):
-        if not isinstance(data.get(key), dict):
-            data.pop(key, None)  # treat as missing
-    return data
-
-
-def apply_save(
-    save: dict[str, Any],
-    player: Player,
-    weapons: WeaponState,
-    enemies: EnemyManager,
-    triggers: list[LevelTrigger],
-    interactables: InteractableManager | None = None,
-    world_map: list[list[int]] | None = None,
-) -> tuple[set[int], dict[str, Any]]:
-    p = save.get("player")
-    if not isinstance(p, dict):
-        p = {}
-    if interactables is not None and world_map is not None:
-        saved_objects = save.get("interactables", {})
-        if isinstance(saved_objects, dict):
-            interactables.apply_state(saved_objects, world_map)
-    def finite(value: Any, fallback: float) -> float:
-        try:
-            result = float(value)
-            return result if math.isfinite(result) else fallback
-        except (TypeError, ValueError):
-            return fallback
-
-    loaded_x = finite(p.get("x"), player.x)
-    loaded_y = finite(p.get("y"), player.y)
-    if world_map is not None and check_collision(world_map, loaded_x, loaded_y, config.PLAYER_RADIUS):
-        loaded_x, loaded_y = player.x, player.y
-    player.x = loaded_x
-    player.y = loaded_y
-    player.camera.angle = finite(p.get("angle"), player.camera.angle)
-    player._health = max(0.0, min(player.max_health, finite(p.get("health"), player.health)))
-    player._stamina = max(0.0, min(player.STAMINA_MAX, finite(p.get("stamina"), player.stamina)))
-    inventory = p.get("inventory", [])
-    player._inventory = [str(item) for item in inventory] if isinstance(inventory, list) else []
-
-    w = save.get("weapons")
-    if not isinstance(w, dict):
-        w = {}
-    try:
-        current = int(w.get("current", weapons.current_index))
-    except (TypeError, ValueError):
-        current = weapons.current_index
-    current = max(0, min(current, len(WEAPON_DEFS) - 1))
-    weapons._current = current
-    unlocked = w.get("unlocked")
-    if isinstance(unlocked, list):
-        weapons.set_unlocked_slots({int(i) for i in unlocked if str(i).lstrip("-").isdigit()})
-    mag = w.get("mag") or []
-    reserve = w.get("reserve") or []
-    for i in range(min(len(mag), len(weapons._mag))):
-        try:
-            weapons._mag[i] = max(0, min(int(mag[i]), int(WEAPON_DEFS[i]["mag_size"] or weapons.INFINITE_AMMO)))
-        except (TypeError, ValueError):
-            continue
-    for i in range(min(len(reserve), len(weapons._reserve))):
-        try:
-            weapons._reserve[i] = max(0, min(int(reserve[i]), int(WEAPON_DEFS[i]["max_ammo"])))
-        except (TypeError, ValueError):
-            continue
-
-    saved_enemies = save.get("enemies", [])
-    if isinstance(saved_enemies, list):
-        # Recreate trigger-spawned enemies that exist in the save but not in
-        # the freshly built level.
-        for entry in saved_enemies[len(enemies.all_enemies):]:
-            if not isinstance(entry, dict):
-                continue
-            try:
-                kind = EnemyType[str(entry.get("etype", "")).upper()]
-            except KeyError:
-                continue
-            ex = finite(entry.get("x"), math.nan)
-            ey = finite(entry.get("y"), math.nan)
-            if math.isnan(ex) or math.isnan(ey):
-                continue
-            enemies.add_enemy(Enemy(etype=kind, x=ex, y=ey,
-                                    patrol_waypoints=[(ex, ey)]))
-        for i, enemy in enumerate(enemies.all_enemies):
-            if i >= len(saved_enemies) or not isinstance(saved_enemies[i], dict):
-                continue
-            data = saved_enemies[i]
-            enemy.x = finite(data.get("x"), enemy.x)
-            enemy.y = finite(data.get("y"), enemy.y)
-            enemy.health = max(0.0, min(enemy.max_health, finite(data.get("health"), enemy.health)))
-            if enemy.health <= 0:
-                enemy.state = AIState.DEAD
-            else:
-                try:
-                    enemy.state = AIState[str(data.get("state", enemy.state.name)).upper()]
-                except KeyError:
-                    pass
-    else:
-        # Compatibility with the original save format.
-        for index in save.get("enemies_dead", []):
-            if isinstance(index, int) and 0 <= index < len(enemies.all_enemies):
-                enemies.all_enemies[index].state = AIState.DEAD
-                enemies.all_enemies[index].health = 0.0
-
-    raw_triggers = save.get("triggers_fired", [])
-    triggers_fired: set[int] = set()
-    if isinstance(raw_triggers, list):
-        for value in raw_triggers:
-            try:
-                index = int(value)
-            except (TypeError, ValueError):
-                continue
-            if 0 <= index < len(triggers):
-                triggers_fired.add(index)
-    for i, tr in enumerate(triggers):
-        if i in triggers_fired:
-            tr.fired = True
-
-    stats = save.get("stats", {})
-    if not isinstance(stats, dict):
-        stats = {}
-    return triggers_fired, stats
-
-
-# ── The Game ───────────────────────────────────────────────
-
-_WORD_RE = re.compile(r"\S+")
-
-
-def _solid(size: tuple[int, int], color: tuple[int, int, int]) -> pygame.Surface:
-    surf = pygame.Surface(size)
-    surf.fill(color)
-    return surf
-
-
-def set_display_mode(fullscreen: bool, headless: bool = False) -> pygame.Surface:
-    """Create the window with SCALED (+FULLSCREEN) and vsync, degrading gracefully."""
-    fs = pygame.FULLSCREEN if (fullscreen and not headless) else 0
-    attempts: list[tuple[int, int]] = []
-    if not headless:   # the dummy video driver has no renderer for SCALED/vsync
-        attempts += [(pygame.SCALED | fs, 1), (pygame.SCALED | fs, 0), (fs, 0)]
-    attempts.append((0, 0))
-    last: Exception | None = None
-    for flags, vsync in attempts:
-        try:
-            if vsync:
-                return pygame.display.set_mode(
-                    (config.SCREEN_WIDTH, config.SCREEN_HEIGHT), flags, vsync=vsync)
-            return pygame.display.set_mode(
-                (config.SCREEN_WIDTH, config.SCREEN_HEIGHT), flags)
-        except (pygame.error, TypeError) as exc:
-            last = exc
-    raise pygame.error(f"could not create display: {last}")
-
-
-def wrap_spans(text: str, measure: Any, max_width: int) -> list[tuple[int, int]]:
-    """Word-wrap *text* into ``(start, end)`` index spans of the original string.
-
-    Explicit newlines are preserved (each starts a new span). Spaces at a wrap
-    point are dropped from the spans. Words wider than *max_width* are split by
-    character. Because spans index the original text, a typewriter-revealed
-    prefix can be laid out with the full text's line breaks (no reflow).
-    """
-    spans: list[tuple[int, int]] = []
-    pos = 0
-    for raw in text.split("\n"):
-        end_of_raw = pos + len(raw)
-        words = [(pos + m.start(), pos + m.end()) for m in _WORD_RE.finditer(raw)]
-        if not words:
-            spans.append((pos, end_of_raw))
-        else:
-            line_start = pos
-            line_end: int | None = None
-            for ws, we in words:
-                if line_end is not None and measure(text[line_start:we]) > max_width:
-                    spans.append((line_start, line_end))
-                    line_start, line_end = ws, None
-                # An over-long word is broken by character.
-                while measure(text[line_start:we]) > max_width and we - line_start > 1:
-                    c = line_start + 1
-                    while c < we - 1 and measure(text[line_start:c + 1]) <= max_width:
-                        c += 1
-                    spans.append((line_start, c))
-                    line_start = c
-                line_end = we
-            spans.append((line_start, line_end if line_end is not None else line_start))
-        pos = end_of_raw + 1
-    return spans
-
-
-def wrap_text(text: str, font: pygame.font.Font, max_width: int) -> list[str]:
-    """Word-wrap *text* to *max_width* pixels using *font* metrics."""
-    return [text[a:b] for a, b in wrap_spans(text, lambda s: font.size(s)[0], max_width)]
+PAUSE_OPTIONS = ["Resume", "Settings", "Save", "Quit to Menu"]
+SETTINGS_ITEMS = ["Mouse Sensitivity", "Master Volume", "SFX Volume",
+                  "Music Volume", "Fullscreen", "Back"]
 
 
 class Game:
-    def __init__(self, headless: bool = False) -> None:
+    def __init__(self, headless: bool = False, autostart: bool = False) -> None:
         self.headless = headless
         if headless:
             os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
@@ -688,17 +105,8 @@ class Game:
         pygame.display.set_caption(config.TITLE)
         self.clock = pygame.time.Clock()
 
-        # Fonts for menus / UI overlays
-        try:
-            self.font_xl = pygame.font.SysFont("Menlo,Courier,monospace", 84, bold=True)
-            self.font_lg = pygame.font.SysFont("Menlo,Courier,monospace", 48, bold=True)
-            self.font_md = pygame.font.SysFont("Menlo,Courier,monospace", 28, bold=True)
-            self.font_sm = pygame.font.SysFont("Menlo,Courier,monospace", 18, bold=True)
-        except Exception:
-            self.font_xl = pygame.font.Font(None, 96)
-            self.font_lg = pygame.font.Font(None, 56)
-            self.font_md = pygame.font.Font(None, 32)
-            self.font_sm = pygame.font.Font(None, 20)
+        self.fonts = make_fonts()
+        self.ui = UICache()
 
         # Sub-systems built lazily when entering PLAYING
         self.renderer: Renderer | None = None
@@ -734,7 +142,6 @@ class Game:
         self.damage_flash_time: float = 0.0
         self.hit_indicator_time: float = 0.0     # directional "you were hit" marker
         self.hit_indicator_angle: float = 0.0    # radians, relative to view (0=ahead)
-        self.death_fade: float = 0.0
         self.transition_alpha: float = 0.0
         self.transition_target: float = 0.0
         self.transition_callback = None  # called at black frame
@@ -779,12 +186,6 @@ class Game:
         # Mouse capture
         self.mouse_grabbed = False
 
-        # Cached per-frame surfaces (see _cached); minimap + terminal wrap caches.
-        self._surf_cache: dict[Any, pygame.Surface] = {}
-        self._minimap_surf: pygame.Surface | None = None
-        self._minimap_map: list[list[int]] | None = None
-        self._wrap_cache: tuple[Any, list[tuple[int, int]]] | None = None
-
         # Resolved key bindings (honour config.KEY_* instead of hardcoding).
         self.k_pause = _resolve_key(config.KEY_PAUSE, pygame.K_ESCAPE)
         self.k_map = _resolve_key(config.KEY_MAP, pygame.K_m)
@@ -796,6 +197,9 @@ class Game:
         ]
         self.k_mouse_release = _resolve_key(
             getattr(config, "KEY_MOUSE_RELEASE", "tab"), pygame.K_TAB)
+
+        if autostart:
+            self._autostart()
 
     # ─── Lifecycle ─────────────────────────────────────
 
@@ -813,8 +217,20 @@ class Game:
                 self.audio.music_volume = self.settings.music_vol
                 self.audio.play_ambient("ambient_hum")
             except Exception as e:
-                print(f"[Audio] init failed: {e}")
+                logger.warning("Audio init failed: %s", e)
                 self.audio = None
+
+    def _autostart(self) -> None:
+        """Skip menu and cutscene: begin a new game directly in PLAYING.
+
+        No "Level Start" checkpoint is written, so smoke runs never clobber a
+        real save.
+        """
+        self._start_new_game()
+        self.state = GameState.PLAYING
+        self.transition_alpha = 0.0
+        self.transition_target = 0.0
+        self._grab_mouse(True)
 
     def _grab_mouse(self, grab: bool) -> None:
         if self.headless:
@@ -895,7 +311,7 @@ class Game:
             try:
                 self.audio.play_ambient(self.level.ambient_track or "ambient_hum")
             except pygame.error as e:
-                print(f"[Audio] ambient failed: {e}")
+                logger.warning("Ambient audio failed: %s", e)
         self.objective_text = "OBJECTIVE: Locate the extraction point"
         self.state = GameState.CUTSCENE
         self.cutscene_lines = [
@@ -933,7 +349,7 @@ class Game:
                 self.interactables, self.world_map,
             )
         except Exception as e:  # corrupt/hand-edited save must not crash
-            print(f"[Save] apply failed: {e!r}")
+            logger.error("Save apply failed: %r", e)
             self._clear_session()
             self.state = GameState.MAIN_MENU
             self._show_message("SAVE FILE CORRUPT - cannot continue", 4.0)
@@ -1000,7 +416,7 @@ class Game:
     def _show_message(self, msg: str, duration: float = 3.0) -> None:
         self.hud_message = msg
         self.hud_message_time = duration
-        print(f"[HUD] {msg}")
+        logger.debug("HUD: %s", msg)
 
     # ─── Main loop ─────────────────────────────────────
 
@@ -1057,7 +473,7 @@ class Game:
     def _enter_pause(self) -> None:
         self.state = GameState.PAUSED
         self.menu_index = 0
-        self.menu_options = ["Resume", "Settings", "Save", "Quit to Menu"]
+        self.menu_options = list(PAUSE_OPTIONS)
         self._grab_mouse(False)
         self._pause_audio()
         self._sfx("menu_click")   # after pause: new sounds are not paused
@@ -1115,7 +531,6 @@ class Game:
             ["Retry from checkpoint", "Main Menu"] if has_save() else ["Main Menu"]
         )
         self.game_over_index = 0
-        self.death_fade = 0.0
         self._grab_mouse(False)
 
     def _game_over_keydown(self, k: int) -> None:
@@ -1168,11 +583,11 @@ class Game:
         melee = bool(weapon.get("melee"))
         if melee:
             self._sfx("menu_click")
-            self._add_shake(0.08, 1.5)
+            self._add_shake(*config.SHAKE_MELEE)
         else:
             self._sfx(sound_map.get(weapon["id"], "pistol_shot"))
-            self.muzzle_flash_time = 0.06
-            self._add_shake(0.15, 4.0)
+            self.muzzle_flash_time = config.MUZZLE_FLASH_TIME
+            self._add_shake(*config.SHAKE_FIRE)
 
         # Push noise for enemy AI
         noise_r = self.weapons.get_noise_radius()
@@ -1195,7 +610,7 @@ class Game:
                 hit.hit_x,
                 hit.hit_y,
                 hit.damage,
-                max_range=0.8,
+                max_range=config.ENEMY_HIT_MAX_RANGE,
                 target_id=hit.entity_id,
             )
             if killed:
@@ -1317,8 +732,7 @@ class Game:
                 self._return_to_main_menu()
 
     def _settings_keydown(self, k: int) -> None:
-        items = ["Mouse Sensitivity", "Master Volume", "SFX Volume",
-                 "Music Volume", "Fullscreen", "Back"]
+        items = SETTINGS_ITEMS
         if k in (pygame.K_w, pygame.K_UP):
             self.settings_index = (self.settings_index - 1) % len(items)
         elif k in (pygame.K_s, pygame.K_DOWN):
@@ -1340,7 +754,7 @@ class Game:
         """Return to whichever state opened Settings."""
         if self._settings_return_state is GameState.PAUSED and self.player is not None:
             self.state = GameState.PAUSED
-            self.menu_options = ["Resume", "Settings", "Save", "Quit to Menu"]
+            self.menu_options = list(PAUSE_OPTIONS)
             self.menu_index = 0
         else:
             self.state = GameState.MAIN_MENU
@@ -1390,12 +804,7 @@ class Game:
             return
         if k in (pygame.K_SPACE, pygame.K_RETURN, pygame.K_KP_ENTER):
             if not screen.text_fully_revealed:
-                # Fast-forward: reveal fully.
-                if screen.pages:
-                    page = screen.pages[screen.current_page_index]
-                    full = screen._build_full_text(page)
-                    screen.revealed_text = full
-                    screen.char_progress = float(len(full))
+                screen.reveal_all()
             elif screen.requires_choice:
                 self._show_message("[TERMINAL] SELECT AN OPTION", 2.0)
             else:
@@ -1411,7 +820,7 @@ class Game:
                 return
 
     def _terminal_choice(
-        self, screen: Any, terminal: Terminal | None, key: str,
+        self, screen: TerminalScreen, terminal: Terminal | None, key: str,
     ) -> None:
         result = screen.make_choice(key)
         if result is None:
@@ -1480,7 +889,7 @@ class Game:
         remaining = self.self_destruct_remaining
         if remaining <= 0.0:
             self._sfx("explosion")
-            self._add_shake(1.0, 12.0)
+            self._add_shake(*config.SHAKE_EXPLOSION)
             self._enter_game_over("SIGNAL CONSUMED")
             return True
         if remaining < 10.0:
@@ -1491,9 +900,9 @@ class Game:
         return False
 
     def _collect_pickups(self) -> None:
-        """Auto-collect floor pickups within 0.6 cells of the player."""
+        """Auto-collect floor pickups within ``config.PICKUP_RADIUS`` of the player."""
         assert self.player and self.weapons and self.interactables
-        for obj in self.interactables.pickups_in_range(self.player, 0.6):
+        for obj in self.interactables.pickups_in_range(self.player, config.PICKUP_RADIUS):
             if isinstance(obj, Keycard):
                 msg = obj.interact(self.player)
                 if msg:
@@ -1538,33 +947,6 @@ class Game:
             self.enemies.trigger_alarm_all(self.player.x, self.player.y)
             self._sfx("alarm", self.interactables.alarm_position())
             self._show_message("ALARM TRIGGERED")
-
-    # ─── Cached surfaces ───────────────────────────────
-
-    def _cached(self, key: Any, build: Any) -> pygame.Surface:
-        surf = self._surf_cache.get(key)
-        if surf is None:
-            surf = build()
-            self._surf_cache[key] = surf
-        return surf
-
-    def _blit_tint(self, color: tuple[int, int, int], alpha: int) -> None:
-        """Blit a cached full-screen solid colour at *alpha* (0-255)."""
-        size = self.screen.get_size()
-        tint = self._cached(("tint", color, size), lambda: _solid(size, color))
-        tint.set_alpha(max(0, min(255, alpha)))
-        self.screen.blit(tint, (0, 0))
-
-    def _scanlines(self, alpha: int) -> pygame.Surface:
-        size = self.screen.get_size()
-
-        def build() -> pygame.Surface:
-            overlay = pygame.Surface(size, pygame.SRCALPHA)
-            for y in range(0, size[1], 3):
-                pygame.draw.line(overlay, (0, 0, 0, alpha), (0, y), (size[0], y), 1)
-            return overlay
-
-        return self._cached(("scan", alpha, size), build)
 
     # ─── Transitions ───────────────────────────────────
 
@@ -1661,8 +1043,8 @@ class Game:
                 applied = self.player.take_damage(dmg)
                 if applied > 0:
                     self.stats["damage_taken"] += applied
-                    self.damage_flash_time = 0.35
-                    self._add_shake(0.2, 5.0)
+                    self.damage_flash_time = config.DAMAGE_FLASH_TIME
+                    self._add_shake(*config.SHAKE_HURT)
                     self._sfx("hurt")
                     # Point the player at whoever hit them.
                     if "x" in evt and "y" in evt:
@@ -1670,7 +1052,7 @@ class Game:
                                             evt["x"] - self.player.x)
                         rel = to_src - self.player.camera.angle
                         self.hit_indicator_angle = (rel + math.pi) % math.tau - math.pi
-                        self.hit_indicator_time = 1.2
+                        self.hit_indicator_time = config.HIT_INDICATOR_TIME
 
         self._play_enemy_events()
 
@@ -1763,10 +1145,7 @@ class Game:
             self.state = GameState.LEVEL_COMPLETE
             self._grab_mouse(False)
             self._show_message("EXTRACTION SUCCESSFUL")
-            try:
-                _save_path().unlink(missing_ok=True)
-            except OSError:
-                pass
+            delete_save()
         elif t == "briefing":
             # Briefings are flavour text: show them, but keep the objective.
             text = trigger.props.get("text", "")
@@ -1801,605 +1180,64 @@ class Game:
                     ))
                 self._show_message("HOSTILES INBOUND", 3.0)
 
+
     # ─── Drawing ───────────────────────────────────────
 
     def _draw(self) -> None:
         st = self.state
         if st == GameState.MAIN_MENU:
-            self._draw_main_menu()
+            self.menu_options = self._main_menu_options()
+            menus.draw_main_menu(self, self.menu_options)
         elif st == GameState.SETTINGS:
-            self._draw_settings()
+            menus.draw_settings(self)
         elif st in (GameState.PLAYING, GameState.TERMINAL, GameState.PAUSED):
-            self._draw_world()
+            world_view.draw_world(self)
             if st == GameState.TERMINAL:
-                self._draw_terminal_overlay()
+                overlays.draw_terminal_overlay(self)
             elif st == GameState.PAUSED:
-                self._draw_pause_overlay()
+                menus.draw_pause_overlay(self)
         elif st == GameState.GAME_OVER:
-            self._draw_world_dim()
-            self._draw_game_over()
+            overlays.draw_world_dim(self)
+            overlays.draw_game_over(self)
         elif st == GameState.LEVEL_COMPLETE:
-            self._draw_world_dim()
-            self._draw_level_complete()
+            overlays.draw_world_dim(self)
+            overlays.draw_level_complete(self)
         elif st == GameState.CUTSCENE:
-            self._draw_cutscene()
+            menus.draw_cutscene(self)
 
         # Full-screen transition overlay
         if self.transition_alpha > 0.001:
-            self._blit_tint(C_BLACK, int(255 * min(1.0, self.transition_alpha)))
-
-    # -- World render --
-
-    def _draw_world(self) -> None:
-        assert self.player and self.renderer and self.hud and self.weapons
-        # Recoil pitch bump → pitch_offset already in camera bob. Renderer reads horizon_shift.
-        self.renderer.render(self.player.camera, self.world_map)
-        # Sprites: enemies + level entity props
-        sprites: list[Sprite] = []
-        if self.enemies is not None:
-            sprites.extend(self.enemies.get_sprites())
-        if self.interactables is not None:
-            for obj in self.interactables.objects:
-                if isinstance(obj, Keycard) and not obj.collected:
-                    sprites.append(Sprite(x=obj.x, y=obj.y, kind="pickup", scale=0.4,
-                                          tex_name=f"keycard_{obj.color.lower()}"))
-                elif isinstance(obj, WeaponPickup) and not obj.collected:
-                    sprites.append(Sprite(x=obj.x, y=obj.y, kind="pickup", scale=0.5,
-                                          tex_name=f"weapon_{obj.weapon_id.lower()}"))
-                elif isinstance(obj, AmmoPickup) and not obj.collected:
-                    sprites.append(Sprite(x=obj.x, y=obj.y, kind="pickup", scale=0.4,
-                                          tex_name="ammo_box"))
-                elif isinstance(obj, HealthPickup) and not obj.collected:
-                    sprites.append(Sprite(x=obj.x, y=obj.y, kind="pickup", scale=0.35,
-                                          tex_name="medkit"))
-                elif isinstance(obj, HealthStation) and not obj.used:
-                    sprites.append(Sprite(x=obj.x, y=obj.y, kind="pickup", scale=0.6,
-                                          tex_name="medkit"))
-                elif isinstance(obj, Terminal):
-                    sprites.append(Sprite(x=obj.x, y=obj.y, kind="prop", scale=0.6,
-                                          tex_name="prop_terminal"))
-                elif isinstance(obj, Vent):
-                    sprites.append(Sprite(x=obj.x, y=obj.y, kind="prop", scale=0.5,
-                                          tex_name="prop_vent"))
-                elif isinstance(obj, AlarmPanel):
-                    sprites.append(Sprite(x=obj.x, y=obj.y, kind="prop", scale=0.5,
-                                          tex_name="prop_alarm", grounded=False,
-                                          v_offset=0.1))
-            for cam in self.interactables.cameras:
-                alert = cam.detection > 0.0 and not cam.disabled
-                sprites.append(Sprite(x=cam.x, y=cam.y, kind="prop", scale=0.4,
-                                      tex_name="prop_camera_alert" if alert else "prop_camera",
-                                      grounded=False, v_offset=0.3))
-        draw_sprites(self.renderer.frame, sprites, self.player.camera,
-                     self.renderer.zbuffer,
-                     horizon_shift=int(self.renderer.horizon_shift),
-                     anim_time=self.game_time)
-        self.renderer.present()
-
-        # Screen shake — blit an offset copy of the framebuffer
-        if self.shake_time > 0 and self.shake_magnitude > 0:
-            ox = int(random.uniform(-self.shake_magnitude, self.shake_magnitude))
-            oy = int(random.uniform(-self.shake_magnitude, self.shake_magnitude))
-            if ox or oy:
-                snapshot = self.screen.copy()
-                self.screen.fill(C_BLACK)
-                self.screen.blit(snapshot, (ox, oy))
-
-        # First-person weapon viewmodel (over world, under HUD)
-        self._draw_weapon()
-
-        # HUD overlay
-        self._sync_hud_state()
-        extra = self._hud_prompt()
-        self.hud.draw(self.screen, self.hud_state, extra_text=extra)
-
-        # Objective (top-right)
-        # Wrapped into the right-hand column so it never reaches the health bar.
-        obj_y = 18
-        for line in wrap_text(self.objective_text, self.font_sm, 400):
-            obj_surf = self.font_sm.render(line, True, C_AMBER)
-            self.screen.blit(obj_surf,
-                             (config.SCREEN_WIDTH - obj_surf.get_width() - 20, obj_y))
-            obj_y += obj_surf.get_height() + 2
-
-        # Self-destruct timer (top-center)
-        if self.self_destruct_remaining is not None:
-            rem = self.self_destruct_remaining
-            mins, secs = divmod(int(math.ceil(rem)), 60)
-            colour = C_RED if rem < 60.0 else C_AMBER
-            t_surf = self.font_lg.render(f"SELF DESTRUCT {mins:02d}:{secs:02d}", True, colour)
-            self.screen.blit(t_surf, ((config.SCREEN_WIDTH - t_surf.get_width()) // 2, 90))
-
-        # Camera detection warning
-        if self.interactables is not None and self.interactables.camera_detection > 0.0:
-            pct = int(self.interactables.camera_detection * 100)
-            w_surf = self.font_sm.render(f"CAMERA DETECTING {pct}%", True, C_RED)
-            y = 150 if self.self_destruct_remaining is not None else 90
-            self.screen.blit(w_surf, ((config.SCREEN_WIDTH - w_surf.get_width()) // 2, y))
-
-        # HUD messages (center-bottom)
-        if self.hud_message_time > 0 and self.hud_message:
-            lines = wrap_text(self.hud_message, self.font_md, config.SCREEN_WIDTH - 120)
-            line_h = self.font_md.get_linesize()
-            y = config.SCREEN_HEIGHT - 120 - (len(lines) - 1) * line_h
-            for line in lines:
-                msg_surf = self.font_md.render(line, True, C_GREEN)
-                self.screen.blit(msg_surf,
-                                 ((config.SCREEN_WIDTH - msg_surf.get_width()) // 2, y))
-                y += line_h
-
-        # Text-mode mini map
-        if self.show_map:
-            self._draw_minimap()
-
-        # Muzzle flash bloom — subtle full-screen warm tint (the sprite in
-        # _draw_weapon provides the localized flash).
-        if self.muzzle_flash_time > 0:
-            alpha = int(70 * (self.muzzle_flash_time / 0.06))
-            self._blit_tint((255, 220, 140), alpha)
-
-        # Damage flash (red vignette)
-        if self.damage_flash_time > 0:
-            self._draw_damage_flash()
-
-        # Directional "hit from" marker
-        if self.hit_indicator_time > 0:
-            self._draw_hit_indicator()
-
-        # Particles (screen-space)
-        self.particles.draw(self.screen)
-
-        # Interact prompt near crosshair (extra_text was passed to HUD; also
-        # show a bigger version for clarity).
-        prompt = self._interact_prompt_text()
-        if prompt:
-            surf = self.font_sm.render(prompt, True, C_WHITE)
-            self.screen.blit(
-                surf,
-                ((config.SCREEN_WIDTH - surf.get_width()) // 2,
-                 config.SCREEN_HEIGHT // 2 + 40),
-            )
-
-    def _draw_weapon(self) -> None:
-        """Draw the first-person weapon viewmodel with idle bob + recoil kick."""
-        if self.weapons is None or self.player is None:
-            return
-        weapon = self.weapons.current_weapon
-        surf = assets.weapon_surface(str(weapon.get("id", "")))
-        if surf is None:
-            return
-
-        # Scale the 128px viewmodel up so it reads at screen scale.
-        scale = config.SCREEN_HEIGHT / 320.0
-        sw = int(surf.get_width() * scale)
-        sh = int(surf.get_height() * scale)
-        # Nearest-neighbour keeps the pixel art crisp; cached per weapon.
-        scaled = self._cached(
-            ("vm", str(weapon.get("id", "")), sw, sh),
-            lambda: pygame.transform.scale(surf, (sw, sh)))
-
-        cam = self.player.camera
-        # Idle/walk sway from the camera bob phase.
-        moving = self.player.sprinting or self.player._moving
-        sway = 1.6 if self.player.sprinting else 1.0
-        bob_x = math.sin(cam.bob_time) * 10.0 * sway if moving else 0.0
-        bob_y = abs(math.cos(cam.bob_time)) * 8.0 * sway if moving else 0.0
-        # Recoil pushes the weapon down/back; reload dips it further.
-        kick = self.weapons.pitch_bump * 5.0
-        if self.weapons.reloading:
-            kick += 40.0
-
-        base_x = (config.SCREEN_WIDTH - sw) // 2 + int(bob_x)
-        base_y = config.SCREEN_HEIGHT - sh + int(bob_y) + int(kick) + 20
-        self.screen.blit(scaled, (base_x, base_y))
-
-        # Localized muzzle flash sprite at the barrel tip.
-        if self.muzzle_flash_time > 0:
-            flash = assets.muzzle_surface()
-            if flash is not None:
-                fscale = min(1.0, self.muzzle_flash_time / 0.06)
-                step = max(1, min(4, math.ceil(fscale * 4)))   # 4 discrete sizes
-                fw = int(flash.get_width() * scale * (0.8 + 0.4 * step / 4))
-                fh = int(flash.get_height() * scale * (0.8 + 0.4 * step / 4))
-                if fw > 0 and fh > 0:
-                    fsurf = self._cached(
-                        ("flash", step, fw, fh),
-                        lambda: pygame.transform.scale(flash, (fw, fh)))
-                    fsurf.set_alpha(int(255 * fscale))
-                    fx = base_x + sw // 2 - fw // 2
-                    fy = base_y - fh // 3
-                    self.screen.blit(fsurf, (fx, fy))
-
-    def _sync_hud_state(self) -> None:
-        """Fill self.hud_state from live player/weapon state."""
-        assert self.player and self.weapons
-        weapon = self.weapons.current_weapon
-        self.hud_state.health = int(self.player.health)
-        self.hud_state.max_health = int(self.player.max_health)
-        self.hud_state.ammo = int(self.weapons.mag_ammo)
-        self.hud_state.mag_size = int(weapon.get("mag_size") or 0)
-        self.hud_state.reserve = int(self.weapons.reserve_ammo)
-        self.hud_state.weapon_name = str(weapon.get("name", "")).upper()
-
-    def _hud_prompt(self) -> str | None:
-        # Sprint/reload state hint at the bottom
-        if self.weapons is None or self.player is None:
-            return None
-        parts: list[str] = []
-        if self.weapons.reloading:
-            parts.append("RELOADING…")
-        elif self.player.sprinting:
-            parts.append("SPRINT")
-        elif self.player.crouching:
-            parts.append("CROUCH")
-        if self.player.stamina < self.player.STAMINA_MAX * 0.25:
-            parts.append(f"STAMINA {int(self.player.stamina):02d}")
-        # Inventory
-        inv = list(self.player._inventory)
-        if inv:
-            parts.append("KEYS: " + ",".join(k.replace("keycard_", "").upper() for k in inv))
-        return " · ".join(parts) if parts else None
-
-    def _interact_prompt_text(self) -> str:
-        if self.interactables is None or self.player is None:
-            return ""
-        obj = self.interactables.check_interaction(self.player, self.world_map)
-        if obj is None:
-            return ""
-        return obj.get_interact_prompt()
-
-    def _draw_damage_flash(self) -> None:
-        """Red vignette around edges when hit (prebuilt once, alpha per frame)."""
-        t = max(0.0, min(1.0, self.damage_flash_time / 0.35))
-        w, h = self.screen.get_size()
-        edge_w = 80
-        levels = 8
-        level = max(1, min(levels, math.ceil(t * levels)))
-
-        def build() -> pygame.Surface:
-            xs = np.arange(w)
-            ys = np.arange(h)
-            dx = np.minimum(xs, w - 1 - xs)[:, None]
-            dy = np.minimum(ys, h - 1 - ys)[None, :]
-            d = np.minimum(dx, dy)
-            a = np.clip(1.0 - d / edge_w, 0.0, 1.0) * (200.0 * level / levels)
-            surf = pygame.Surface((w, h), pygame.SRCALPHA)
-            surf.fill((200, 30, 30, 0))
-            pygame.surfarray.pixels_alpha(surf)[:] = a.astype(np.uint8)
-            return surf
-
-        # Prebuilt per quantised intensity (per-pixel alpha only: the fast blit
-        # path); only the four border strips are blitted.
-        vignette = self._cached(("vignette", level, w, h), build)
-        ew = min(edge_w, w // 2, h // 2)
-        blit = self.screen.blit
-        blit(vignette, (0, 0), (0, 0, w, ew))
-        blit(vignette, (0, h - ew), (0, h - ew, w, ew))
-        blit(vignette, (0, ew), (0, ew, ew, h - 2 * ew))
-        blit(vignette, (w - ew, ew), (w - ew, ew, ew, h - 2 * ew))
-
-    def _draw_hit_indicator(self) -> None:
-        """Red wedge around the crosshair pointing toward the last attacker.
-
-        The marker orbits the screen centre: straight up = ahead, sides = left/
-        right, straight down = directly behind you. Turn toward it to find the
-        threat you can't yet see.
-        """
-        cx = config.SCREEN_WIDTH // 2
-        cy = config.SCREEN_HEIGHT // 2
-        rel = self.hit_indicator_angle
-        radius = min(config.SCREEN_WIDTH, config.SCREEN_HEIGHT) * 0.32
-        # rel=0 -> up; +right; +/-pi -> down.
-        ox = math.sin(rel)
-        oy = -math.cos(rel)
-        px = cx + ox * radius
-        py = cy + oy * radius
-        alpha = int(220 * min(1.0, self.hit_indicator_time / 1.2))
-
-        # An arrowhead pointing outward from centre.
-        size = 34.0
-        tx, ty = ox, oy                 # outward
-        nx, ny = -oy, ox                # perpendicular
-        tip = (px + tx * size, py + ty * size)
-        left = (px - tx * size * 0.4 + nx * size * 0.7,
-                py - ty * size * 0.4 + ny * size * 0.7)
-        right = (px - tx * size * 0.4 - nx * size * 0.7,
-                 py - ty * size * 0.4 - ny * size * 0.7)
-        # Draw into a small cached scratch surface covering the arrow only.
-        pts = [tip, left, right]
-        bx = int(min(p[0] for p in pts)) - 3
-        by = int(min(p[1] for p in pts)) - 3
-        bw = int(max(p[0] for p in pts)) + 3 - bx
-        bh = int(max(p[1] for p in pts)) + 3 - by
-        overlay = self._cached(("hit", 128, 128), lambda: pygame.Surface((128, 128), pygame.SRCALPHA))
-        if bw <= 128 and bh <= 128:
-            overlay.fill((0, 0, 0, 0))
-            local = [(p[0] - bx, p[1] - by) for p in pts]
-            pygame.draw.polygon(overlay, (230, 40, 40, alpha), local)
-            pygame.draw.polygon(overlay, (255, 160, 160, alpha), local, 2)
-            self.screen.blit(overlay, (bx, by), (0, 0, bw, bh))
-
-    def _draw_world_dim(self) -> None:
-        """Draw the last world frame dimmed (for game-over/level-complete)."""
-        if self.renderer is not None and self.player is not None:
-            # Render one more frame so we have something to show.
-            try:
-                self.renderer.render(self.player.camera, self.world_map)
-                self.renderer.present()
-            except Exception:
-                self.screen.fill(C_BLACK)
-        else:
-            self.screen.fill(C_BLACK)
-        self._blit_tint(C_BLACK, 180)
-
-    # ── Minimap (text mode) ────────────────────────────
-
-    def _draw_minimap(self) -> None:
-        """Draw a small overhead map in the bottom-left corner.
-
-        Kept clear of the top-right objective text and the top-left health bar.
-        """
-        if not self.world_map or self.player is None:
-            return
-        w = len(self.world_map[0])
-        h = len(self.world_map)
-        cell = 3
-        pad = 20
-        x0 = pad
-        y0 = config.SCREEN_HEIGHT - h * cell - pad
-        if self._minimap_surf is None or self._minimap_map != self.world_map:
-            # Rebuild only when the map changed (doors open/close).
-            bg = pygame.Surface((w * cell + 8, h * cell + 8), pygame.SRCALPHA)
-            bg.fill((0, 0, 0, 180))
-            for row in range(h):
-                for col in range(w):
-                    v = self.world_map[row][col]
-                    color = (30, 60, 40) if v == 0 else (100, 180, 120)
-                    pygame.draw.rect(bg, color,
-                                     (4 + col * cell, 4 + row * cell, cell - 1, cell - 1))
-            self._minimap_surf = bg
-            self._minimap_map = [list(r) for r in self.world_map]
-        self.screen.blit(self._minimap_surf, (x0 - 4, y0 - 4))
-        # Player dot
-        px = int(x0 + self.player.x * cell)
-        py = int(y0 + self.player.y * cell)
-        pygame.draw.circle(self.screen, C_AMBER, (px, py), 3)
-
-    # ── Main menu draw ─────────────────────────────────
-
-    def _draw_menu_background(self) -> None:
-        self.screen.fill(C_MENU_BG)
-        # Scanlines
-        self.screen.blit(self._scanlines(100), (0, 0))
-
-    def _draw_main_menu(self) -> None:
-        self._draw_menu_background()
-        title_img = assets.title_surface()
-        if title_img is not None:
-            scale = min(2.0, (config.SCREEN_WIDTH * 0.7) / title_img.get_width())
-            tw = int(title_img.get_width() * scale)
-            th = int(title_img.get_height() * scale)
-            scaled = self._cached(("title", tw, th),
-                                  lambda: pygame.transform.scale(title_img, (tw, th)))
-            self.screen.blit(scaled, ((config.SCREEN_WIDTH - tw) // 2, 100))
-        else:
-            title = self.font_xl.render("BLACKSITE: ECHO", True, C_GREEN)
-            # Chunky drop shadow
-            shadow = self.font_xl.render("BLACKSITE: ECHO", True, C_GREEN_DIM)
-            cx = (config.SCREEN_WIDTH - title.get_width()) // 2
-            self.screen.blit(shadow, (cx + 4, 120 + 4))
-            self.screen.blit(title, (cx, 120))
-
-        subtitle = self.font_sm.render("v0.1 · signal recovery module",
-                                       True, C_AMBER_DIM)
-        self.screen.blit(subtitle,
-                         ((config.SCREEN_WIDTH - subtitle.get_width()) // 2, 220))
-
-        # Options
-        options = self._main_menu_options()
-        self.menu_options = options
-        y = 340
-        for i, label in enumerate(options):
-            selected = (i == self.menu_index)
-            color = C_GREEN if selected else C_GREEN_DIM
-            prefix = ">" if selected else " "
-            text = f"{prefix} {label}"
-            surf = self.font_lg.render(text, True, color)
-            self.screen.blit(surf,
-                             ((config.SCREEN_WIDTH - surf.get_width()) // 2, y))
-            y += 64
-
-        hint = self.font_sm.render(
-            "W/S or ↑/↓ to select · ENTER to confirm · ESC to quit",
-            True, C_AMBER_DIM)
-        self.screen.blit(hint,
-                         ((config.SCREEN_WIDTH - hint.get_width()) // 2,
-                          config.SCREEN_HEIGHT - 40))
-
-    # ── Settings draw ──────────────────────────────────
-
-    def _draw_settings(self) -> None:
-        self._draw_menu_background()
-        title = self.font_lg.render("SETTINGS", True, C_GREEN)
-        self.screen.blit(title,
-                         ((config.SCREEN_WIDTH - title.get_width()) // 2, 100))
-        s = self.settings
-        items = [
-            ("Mouse Sensitivity", self._slider_str(s.mouse_sens)),
-            ("Master Volume", self._slider_str(s.master_vol)),
-            ("SFX Volume", self._slider_str(s.sfx_vol)),
-            ("Music Volume", self._slider_str(s.music_vol)),
-            ("Fullscreen", "[X]" if s.fullscreen else "[ ]"),
-            ("Back", ""),
-        ]
-        y = 220
-        for i, (label, val) in enumerate(items):
-            selected = (i == self.settings_index)
-            color = C_GREEN if selected else C_GREEN_DIM
-            prefix = ">" if selected else " "
-            text = f"{prefix} {label:<22} {val}"
-            surf = self.font_md.render(text, True, color)
-            self.screen.blit(surf,
-                             ((config.SCREEN_WIDTH - surf.get_width()) // 2, y))
-            y += 48
-        hint = self.font_sm.render(
-            "←/→ to adjust · ENTER to confirm · ESC to go back",
-            True, C_AMBER_DIM)
-        self.screen.blit(hint,
-                         ((config.SCREEN_WIDTH - hint.get_width()) // 2,
-                          config.SCREEN_HEIGHT - 40))
-
-    @staticmethod
-    def _slider_str(value: float) -> str:
-        v = max(0.0, min(1.0, value))
-        filled = int(round(v * 10))
-        bar = "[" + "#" * filled + "-" * (10 - filled) + f"] {int(v * 100):3d}%"
-        return bar
-
-    # ── Pause overlay ──────────────────────────────────
-
-    def _draw_pause_overlay(self) -> None:
-        self._blit_tint(C_BLACK, 160)
-
-        title = self.font_lg.render("PAUSED", True, C_GREEN)
-        self.screen.blit(title,
-                         ((config.SCREEN_WIDTH - title.get_width()) // 2, 120))
-        y = 260
-        for i, label in enumerate(self.menu_options):
-            selected = (i == self.menu_index)
-            color = C_GREEN if selected else C_GREEN_DIM
-            prefix = ">" if selected else " "
-            surf = self.font_md.render(f"{prefix} {label}", True, color)
-            self.screen.blit(surf,
-                             ((config.SCREEN_WIDTH - surf.get_width()) // 2, y))
-            y += 44
-
-    # ── Terminal overlay ───────────────────────────────
-
-    def _draw_terminal_overlay(self) -> None:
-        if self.interactables is None:
-            return
-        screen_data = self.interactables.get_active_terminal_screen()
-        if screen_data is None:
-            return
-        pad = 60
-        w = config.SCREEN_WIDTH - pad * 2
-        h = config.SCREEN_HEIGHT - pad * 2
-        surf = pygame.Surface((w, h), pygame.SRCALPHA)
-        surf.fill((0, 8, 4, 235))
-        pygame.draw.rect(surf, C_GREEN, (0, 0, w, h), 3)
-        self.screen.blit(surf, (pad, pad))
-
-        # Wrap the FULL page text once (cached) and reveal by character count,
-        # so lines never reflow while the typewriter effect runs.
-        full = screen_data.full_text
-        text_w = w - 60
-        key = (full, text_w)
-        if self._wrap_cache is None or self._wrap_cache[0] != key:
-            self._wrap_cache = (key, wrap_spans(
-                full, lambda s: self.font_md.size(s)[0], text_w))
-        shown = len(screen_data.revealed_text)
-        y = pad + 30
-        for a, b in self._wrap_cache[1]:
-            if a > shown:
-                break
-            line = full[a:min(b, shown)]
-            line_surf = self.font_md.render(line, True, C_GREEN)
-            self.screen.blit(line_surf, (pad + 30, y))
-            y += line_surf.get_height() + 4
-            if y > config.SCREEN_HEIGHT - pad - 40:
-                break
-
-        # Blinking cursor if still typing
-        if not screen_data.text_fully_revealed:
-            blink = int(time.time() * 3) % 2 == 0
-            if blink:
-                cursor = self.font_md.render("_", True, C_GREEN)
-                self.screen.blit(cursor, (pad + 30, y))
-
-        hint = self.font_sm.render(
-            "SPACE/ENTER to advance · 1-4 to choose · E/ESC to close",
-            True, C_AMBER)
-        self.screen.blit(hint,
-                         ((config.SCREEN_WIDTH - hint.get_width()) // 2,
-                          config.SCREEN_HEIGHT - pad + 4))
-
-    # ── Game over / level complete ─────────────────────
-
-    def _draw_game_over(self) -> None:
-        title = self.font_xl.render(self.game_over_title, True, C_RED)
-        cx = (config.SCREEN_WIDTH - title.get_width()) // 2
-        self.screen.blit(title, (cx, 160))
-        self._draw_stats_block(280)
-        y = config.SCREEN_HEIGHT - 150
-        for i, label in enumerate(self.game_over_options):
-            selected = i == self.game_over_index
-            surf = self.font_md.render(("> " if selected else "  ") + label, True,
-                                       C_AMBER if selected else C_HUD)
-            self.screen.blit(surf, ((config.SCREEN_WIDTH - surf.get_width()) // 2, y))
-            y += 40
-
-    def _draw_level_complete(self) -> None:
-        title = self.font_xl.render("EXTRACTION SUCCESSFUL", True, C_GREEN)
-        cx = (config.SCREEN_WIDTH - title.get_width()) // 2
-        self.screen.blit(title, (cx, 160))
-        self._draw_stats_block(280)
-        prompt = self.font_md.render("Press ENTER to continue", True, C_AMBER)
-        self.screen.blit(prompt,
-                         ((config.SCREEN_WIDTH - prompt.get_width()) // 2,
-                          config.SCREEN_HEIGHT - 90))
-
-    def _draw_stats_block(self, y0: int) -> None:
-        elapsed = float(self.stats.get("elapsed", 0.0))
-        mm = int(elapsed // 60)
-        ss = int(elapsed % 60)
-        rows = [
-            f"Enemies neutralised : {self.stats.get('enemies_killed', 0)}",
-            f"Items collected     : {self.stats.get('items_collected', 0)}",
-            f"Shots fired         : {self.stats.get('shots_fired', 0)}",
-            f"Damage taken        : {int(self.stats.get('damage_taken', 0))}",
-            f"Time elapsed        : {mm:02d}:{ss:02d}",
-        ]
-        y = y0
-        for row in rows:
-            surf = self.font_md.render(row, True, C_GREEN)
-            self.screen.blit(surf,
-                             ((config.SCREEN_WIDTH - surf.get_width()) // 2, y))
-            y += 42
-
-    # ── Cutscene ───────────────────────────────────────
-
-    def _draw_cutscene(self) -> None:
-        self.screen.fill(C_BLACK)
-        # Slow fade-in as t rises
-        alpha = min(1.0, self.cutscene_time * 0.6)
-        y = 200
-        for line in self.cutscene_lines:
-            if not line:
-                y += 24
-                continue
-            font = self.font_lg if line == "BLACKSITE: ECHO" else self.font_md
-            color = C_GREEN if line == "BLACKSITE: ECHO" else C_AMBER
-            surf = font.render(line, True, color)
-            surf.set_alpha(int(alpha * 255))
-            self.screen.blit(surf,
-                             ((config.SCREEN_WIDTH - surf.get_width()) // 2, y))
-            y += surf.get_height() + 12
-        # Scanline overlay
-        self.screen.blit(self._scanlines(90), (0, 0))
+            self.ui.blit_tint(self.screen, C_BLACK, int(255 * min(1.0, self.transition_alpha)))
 
 
 # ── Entry point ────────────────────────────────────────────
 
-def main(argv: list[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="BLACKSITE: ECHO")
     parser.add_argument("--headless", action="store_true",
                         help="Run without a window (smoke test).")
     parser.add_argument("--frames", type=int, default=None,
                         help="Run for N frames then exit (for CI/tests).")
-    args = parser.parse_args(argv)
+    parser.add_argument("--autostart", action="store_true",
+                        help="Skip the menu and cutscene: start a new game in PLAYING "
+                             "(writes no checkpoint).")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="Seed the random number generators for reproducible runs.")
+    parser.add_argument("--verbose", action="store_true",
+                        help="Debug logging (includes every HUD message).")
+    return parser
 
-    game = Game(headless=args.headless)
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="[%(name)s] %(message)s",
+    )
+    if args.seed is not None:
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+    game = Game(headless=args.headless, autostart=args.autostart)
     return game.run(max_frames=args.frames)
 
 

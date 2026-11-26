@@ -1,3 +1,5 @@
+> **Historical document.** This is the original build plan, written before implementation. It is stale: it references a different project path, `pygame_gui`, and files that were never created. See `README.md` for the current layout and `improvement-plan.md` for current work.
+
 # BLACKSITE: ECHO — Build Plan
 
 ## Overview

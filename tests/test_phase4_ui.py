@@ -87,7 +87,7 @@ class CacheTests(GameCaseBase):
         g.muzzle_flash_time = 0.05
         g.hit_indicator_time = 1.0
         self.frame()
-        first = dict(g._surf_cache)
+        first = dict(g.ui.surfaces)
         self.assertTrue(any(k[0] == "vignette" for k in first))
         self.assertTrue(any(k[0] == "vm" for k in first))
         g.damage_flash_time = 0.3
@@ -95,21 +95,21 @@ class CacheTests(GameCaseBase):
         g.hit_indicator_time = 1.0
         self.frame()
         for key, surf in first.items():
-            self.assertIs(g._surf_cache[key], surf)
+            self.assertIs(g.ui.surfaces[key], surf)
 
     def test_minimap_cached_and_invalidated_on_door_change(self) -> None:
         g = self.game
         g.show_map = True
         self.frame()
-        surf = g._minimap_surf
+        surf = g.ui.minimap_surf
         self.assertIsNotNone(surf)
         self.frame()
-        self.assertIs(g._minimap_surf, surf)
+        self.assertIs(g.ui.minimap_surf, surf)
         door = next(o for o in g.interactables.objects if isinstance(o, Door))
         cx, cy = int(door.x), int(door.y)
         g.world_map[cy][cx] = 0 if g.world_map[cy][cx] else 5
         self.frame()
-        self.assertIsNot(g._minimap_surf, surf)
+        self.assertIsNot(g.ui.minimap_surf, surf)
 
     def test_terminal_overlay_wraps_without_error(self) -> None:
         g = self.game
@@ -120,8 +120,8 @@ class CacheTests(GameCaseBase):
         for _ in range(5):
             term.term_screen.update(0.5)
             g._draw()
-        self.assertIsNotNone(g._wrap_cache)
-        self.assertGreater(len(g._wrap_cache[1]), 1)
+        self.assertIsNotNone(g.ui.wrap_cache)
+        self.assertGreater(len(g.ui.wrap_cache[1]), 1)
 
 
 class FocusTests(GameCaseBase):

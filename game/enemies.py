@@ -23,7 +23,6 @@ from engine.sprites import Sprite
 from game.pathfinding import find_path
 from game.physics import raycast_hit, resolve_movement
 
-
 # ── Enums ──────────────────────────────────────────────────
 
 class EnemyType(Enum):

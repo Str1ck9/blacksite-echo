@@ -30,3 +30,10 @@ build/
 
 # Codex session artifact
 resume.codex
+
+# Claude session artifact
+resume.claude
+
+# Tooling caches
+.ruff_cache/
+.mypy_cache/

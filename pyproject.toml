@@ -1,0 +1,52 @@
+[project]
+name = "blacksite-echo"
+version = "0.1.0"
+description = "Retro tactical first-person shooter on a from-scratch NumPy raycasting engine."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+dependencies = [
+    "pygame-ce>=2.5,<3",
+    "numpy>=1.26,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.6",
+    "mypy>=1.10",
+    "pyflakes>=3.2",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = [".venv", "build", "dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B"]
+ignore = [
+    "E501",  # line length is not enforced
+    "E701",  # one-line compound statements are used in places
+    "E702",
+    "E741",  # short names (l, O, I) in math code
+    "B007",  # unused loop variable
+    "B008",
+    "B905",  # zip() strict=
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Entry points adjust sys.path before importing project modules.
+"main.py" = ["E402"]
+"tools/*.py" = ["E402"]
+"tests/*.py" = ["E402"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["engine", "game", "level", "tools", "ui", "config"]
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+check_untyped_defs = false
+warn_unused_ignores = false
+disallow_untyped_defs = false
+exclude = ["^\\.venv/", "^build/", "^dist/"]

@@ -8,7 +8,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tools.level_check import (  # noqa: E402
-    DOOR_CELL, cell, doors, load, reachable, simulate,
+    DOOR_CELL,
+    cell,
+    doors,
+    load,
+    reachable,
+    simulate,
 )
 
 

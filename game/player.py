@@ -7,8 +7,8 @@ Interface (public):
     .update(dt, keys_pressed, mouse_rel, world_map)   # per-frame tick
     .take_damage(amount)
     .heal(amount)
-    .add_weapon(weapon)
-    .has_weapon(weapon_id)
+    .to_dict() / .from_dict(data, world_map)          # save/load state
+    .inventory, .moving
     .health, .max_health, .stamina, .crouching, .sprinting, .is_alive
 """
 
@@ -23,6 +23,7 @@ import config
 from engine.camera import Camera
 from game.bindings import resolve_key
 from game.physics import check_collision, resolve_movement
+from game.util import finite_float
 
 
 class Player:
@@ -89,8 +90,7 @@ class Player:
         # ── iframes ─────────────────────────────────────────
         self._iframes_remaining: float = 0.0
 
-        # ── weapons / inventory ─────────────────────────────
-        self._weapons: dict[str, Any] = {}          # weapon_id -> weapon_data
+        # ── inventory ───────────────────────────────────────
         self._inventory: list[str] = []              # item_id list (keycards, keys, etc.)
 
     # ── properties ─────────────────────────────────────────
@@ -114,6 +114,16 @@ class Player:
     @property
     def sprinting(self) -> bool:
         return self._sprinting
+
+    @property
+    def moving(self) -> bool:
+        """True if movement input was applied on the last update."""
+        return self._moving
+
+    @property
+    def inventory(self) -> tuple[str, ...]:
+        """Read-only snapshot of carried item ids."""
+        return tuple(self._inventory)
 
     @property
     def is_alive(self) -> bool:
@@ -162,15 +172,40 @@ class Player:
         """Restore health, capped at max_health."""
         self._health = min(self._max_health, self._health + amount)
 
-    # ── weapon interface ───────────────────────────────────
+    # ── persistence ────────────────────────────────────────
 
-    def add_weapon(self, weapon: dict[str, Any]) -> None:
-        """Register a weapon dictionary keyed by weapon_id."""
-        wid = weapon.get("id", "_unknown")
-        self._weapons[wid] = weapon
+    def to_dict(self) -> dict[str, Any]:
+        """Serialise position, view angle, vitals and inventory."""
+        return {
+            "x": self.x,
+            "y": self.y,
+            "angle": self.camera.angle,
+            "health": self.health,
+            "stamina": self.stamina,
+            "inventory": list(self._inventory),
+        }
 
-    def has_weapon(self, weapon_id: str) -> bool:
-        return weapon_id in self._weapons
+    def from_dict(
+        self,
+        data: dict[str, Any],
+        world_map: Sequence[Sequence[int]] | None = None,
+    ) -> None:
+        """Restore state from :meth:`to_dict` output, tolerating bad values.
+
+        Missing or non-finite fields keep their current value; a saved position
+        inside a wall is ignored.
+        """
+        x = finite_float(data.get("x"), self.x)
+        y = finite_float(data.get("y"), self.y)
+        if world_map is not None and check_collision(world_map, x, y, config.PLAYER_RADIUS):
+            x, y = self.x, self.y
+        self.x = x
+        self.y = y
+        self.camera.angle = finite_float(data.get("angle"), self.camera.angle)
+        self._health = max(0.0, min(self._max_health, finite_float(data.get("health"), self._health)))
+        self._stamina = max(0.0, min(self.STAMINA_MAX, finite_float(data.get("stamina"), self._stamina)))
+        inventory = data.get("inventory", [])
+        self._inventory = [str(i) for i in inventory] if isinstance(inventory, list) else []
 
     # ── inventory interface ────────────────────────────────
 

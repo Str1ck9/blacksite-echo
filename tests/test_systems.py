@@ -18,9 +18,9 @@ import main
 from engine import textures
 from engine.camera import Camera
 from engine.sprites import Sprite, draw_sprites
-from game.enemies import Enemy, EnemyManager, EnemyType, AIState
+from game.enemies import AIState, Enemy, EnemyManager, EnemyType
 from game.player import Player
-from game.weapons import WeaponState, WEAPON_DEFS
+from game.weapons import WeaponState
 
 
 class _Keys:
@@ -226,7 +226,6 @@ class SystemsTests(unittest.TestCase):
         guard.fire_cooldown = 0.0
         mgr = EnemyManager([guard])
         # Force a guaranteed hit by pinning accuracy high for the roll window.
-        import game.enemies as en
         events = []
         for _ in range(30):
             events = mgr.update(1 / 60, world, 3.5, 1.5)

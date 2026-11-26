@@ -15,13 +15,12 @@ from __future__ import annotations
 
 import enum
 import math
-from dataclasses import dataclass, field
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 import config
 from game.physics import check_collision, raycast_hit
-
 
 # ── Enums ────────────────────────────────────────────────
 
@@ -162,6 +161,15 @@ class TerminalScreen:
         page = self.current_page
         return "" if page is None else self._build_full_text(page)
 
+    def reveal_all(self) -> None:
+        """Fast-forward: show the whole current page immediately."""
+        page = self.current_page
+        if page is None:
+            return
+        full = self._build_full_text(page)
+        self.revealed_text = full
+        self.char_progress = float(len(full))
+
     def _build_full_text(self, page: TerminalPage) -> str:
         """Combine lines and choice labels into a single string."""
         parts = list(page.lines)
@@ -182,8 +190,6 @@ class Interactable:
     """
     x: float
     y: float
-    width: float = 1.0
-    height: float = 1.0
     save_id: str = ""             # assigned by InteractableManager.add_object
 
     def __post_init__(self) -> None:
@@ -197,9 +203,6 @@ class Interactable:
     def get_interact_prompt(self) -> str:
         """Return a short prompt line for the HUD (e.g. '[E] Use Terminal')."""
         return ""
-
-
-TERMINAL_PROMPTS: dict[str, str] = {}
 
 
 # ── Terminal ─────────────────────────────────────────────
@@ -237,9 +240,7 @@ class Door(Interactable):
     """A door in the level map.
 
     States: OPEN, CLOSED, LOCKED.
-    Orientation affects which wall index the door controls.
     """
-    orientation: str = "vertical"          # "vertical" or "horizontal"
     state: DoorState = DoorState.CLOSED
     required_keycard: str | None = None    # e.g. "keycard_blue"
     linked_terminal: Terminal | None = None  # terminal that unlocks this door
@@ -271,7 +272,7 @@ class Door(Interactable):
             if self.required_keycard and player.has_item(self.required_keycard):
                 self.state = DoorState.OPEN
                 self._opened_elapsed = 0.0
-                self._update_map(world_map, remove=True)
+                self.apply_to_map(world_map)
                 player.remove_item(self.required_keycard)
                 return f"DOOR UNLOCKED — {self.required_keycard} used"
             # Try linked terminal unlock
@@ -279,12 +280,12 @@ class Door(Interactable):
                 # Terminal has been cleared / used — door unlocked
                 self.state = DoorState.OPEN
                 self._opened_elapsed = 0.0
-                self._update_map(world_map, remove=True)
+                self.apply_to_map(world_map)
                 return "DOOR UNLOCKED — Terminal override"
             if self.unlock_condition is not None and self.unlock_condition():
                 self.state = DoorState.OPEN
                 self._opened_elapsed = 0.0
-                self._update_map(world_map, remove=True)
+                self.apply_to_map(world_map)
                 return "DOOR UNLOCKED"
             return self.locked_message
 
@@ -292,13 +293,13 @@ class Door(Interactable):
             if self._occupied_by([(player.x, player.y)]):
                 return "DOOR BLOCKED"
             self.state = DoorState.CLOSED
-            self._update_map(world_map, remove=False)
+            self.apply_to_map(world_map)
             return "DOOR CLOSED"
 
         # CLOSED -> OPEN
         self.state = DoorState.OPEN
         self._opened_elapsed = 0.0
-        self._update_map(world_map, remove=True)
+        self.apply_to_map(world_map)
         return "DOOR OPENED"
 
     def _occupied_by(self, occupants: Sequence[tuple[float, float]]) -> bool:
@@ -326,15 +327,15 @@ class Door(Interactable):
                     self._opened_elapsed = 0.0
                     return
                 self.state = DoorState.CLOSED
-                self._update_map(world_map, remove=False)
+                self.apply_to_map(world_map)
 
-    def _update_map(self, world_map: list[list[int]], remove: bool) -> None:
-        """Add or remove the door cell from the world map.
+    def apply_to_map(self, world_map: list[list[int]]) -> None:
+        """Write this door's current state into *world_map*.
 
-        For a vertical door the cell is at (x, y) with door wall value 99.
-        For a horizontal door, same position but we use a different index
-        convention. The map value 0 = empty, non-zero = wall.
+        An OPEN door clears its cell (0 = passable); otherwise the authored
+        wall value is restored.
         """
+        remove = self.state == DoorState.OPEN
         cell_x = int(self.x)
         cell_y = int(self.y)
         if cell_y < 0 or cell_y >= len(world_map):
@@ -780,7 +781,7 @@ class InteractableManager:
             if terminal.term_screen.is_open:
                 terminal.term_screen.update(dt)
 
-    def pickups_in_range(self, player: Any, radius: float = 0.6) -> list[Interactable]:
+    def pickups_in_range(self, player: Any, radius: float = config.PICKUP_RADIUS) -> list[Interactable]:
         """Uncollected floor pickups (keycards, weapons, ammo) within *radius* cells."""
         found: list[Interactable] = []
         r2 = radius * radius
@@ -887,7 +888,7 @@ class InteractableManager:
                     obj.state = DoorState[str(data.get("state", obj.state.name)).upper()]
                 except KeyError:
                     continue
-                obj._update_map(world_map, remove=obj.state == DoorState.OPEN)
+                obj.apply_to_map(world_map)
             elif isinstance(obj, (Keycard, WeaponPickup, AmmoPickup)):
                 obj.collected = bool(data.get("collected", obj.collected))
             elif isinstance(obj, HealthStation):

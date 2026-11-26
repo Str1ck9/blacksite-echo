@@ -21,7 +21,6 @@ import pygame
 
 import config
 
-
 # ── Colours ─────────────────────────────────────────────
 COL_BG = (0, 0, 0)
 COL_HEALTH = (60, 220, 90)

@@ -2,6 +2,21 @@
 
 Code review of `main` at `9c6ad1d`, 2026-11-26. Scope: all Python source (~7,000 lines), `level/level1.json`, assets, tests, and docs.
 
+## Status
+
+Updated 2026-11-26. Work is on branch `improvements/phase-1`.
+
+| Phase | State | Commit |
+|---|---|---|
+| 1 Bugs | Done | `61e9345` |
+| 2 Level design | Done | `d727cd9` |
+| 3 Enemy AI and combat feel | Done | `16343a3` |
+| 4 Rendering and presentation | Done | `8833b4d` |
+| 5 Code health and tooling | In progress | uncommitted |
+
+- Skipped: item 4.10 (bundle a monospace font). Fonts still come from the host system.
+- Known limitation: dropped pickups do not persist across save/load.
+
 ## 1. Summary
 
 The engine is in better shape than the game built on it. The raycaster, sprite compositing, save/load and settings code are solid and defensively written. The gaps are in gameplay wiring: several advertised systems are either bypassable, broken by a small logic error, or implemented but never called.

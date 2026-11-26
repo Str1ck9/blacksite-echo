@@ -6,10 +6,14 @@ Positional audio, sound generation, music playback.
 import logging
 import math
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 import config
+
+if TYPE_CHECKING:
+    import pygame
 
 logger = logging.getLogger(__name__)
 
@@ -923,7 +927,7 @@ class AudioManager:
                 break
 
         if path is None:
-            print(f"[Audio] Music '{name}' not found in {music_dir}")
+            logger.warning("Music '%s' not found in %s", name, music_dir)
             return
 
         try:
@@ -932,7 +936,7 @@ class AudioManager:
             pygame.mixer.music.play(loops=-1 if loop else 0)
             self.current_music = name
         except pygame.error as e:
-            print(f"[Audio] Music error: {e}")
+            logger.error("Music error: %s", e)
 
     def stop_music(self) -> None:
         if not self._available:

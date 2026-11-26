@@ -37,9 +37,9 @@ if str(ROOT) not in sys.path:
 import pygame
 
 import config
-from engine.renderer import MAP, Renderer
-from engine.sprites import Sprite, default_sprite_set, draw_sprites
 from engine.hud import HUD, HUDState
+from engine.renderer import MAP, Renderer
+from engine.sprites import default_sprite_set, draw_sprites
 from game.player import Player
 
 

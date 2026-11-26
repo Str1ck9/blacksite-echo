@@ -20,7 +20,6 @@ from typing import Any, Sequence
 import config
 from game.physics import raycast_hit
 
-
 # ─── Hit Result ───────────────────────────────────────────────
 
 @dataclass
@@ -172,7 +171,7 @@ class WeaponState:
         ws.switch_weapon(1)
     """
 
-    SWITCH_COOLDOWN: float = 0.3  # seconds
+    SWITCH_COOLDOWN: float = config.WEAPON_SWITCH_COOLDOWN  # seconds
     # Special melee "magazine" counts as infinite
     INFINITE_AMMO: int = 9999
 
@@ -293,6 +292,39 @@ class WeaponState:
         valid = {i for i in slots if 0 <= i < len(WEAPON_DEFS)}
         valid.add(self._current)
         self._unlocked = valid
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialise the selected slot, unlocked slots and ammo counts."""
+        return {
+            "current": self._current,
+            "unlocked": sorted(self._unlocked),
+            "mag": list(self._mag),
+            "reserve": list(self._reserve),
+        }
+
+    def from_dict(self, data: dict[str, Any]) -> None:
+        """Restore from :meth:`to_dict` output, clamping every value."""
+        try:
+            current = int(data.get("current", self._current))
+        except (TypeError, ValueError):
+            current = self._current
+        self._current = max(0, min(current, len(WEAPON_DEFS) - 1))
+        unlocked = data.get("unlocked")
+        if isinstance(unlocked, list):
+            self.set_unlocked_slots({int(i) for i in unlocked if str(i).lstrip("-").isdigit()})
+        mag = data.get("mag") or []
+        reserve = data.get("reserve") or []
+        for i in range(min(len(mag), len(self._mag))):
+            try:
+                cap = int(WEAPON_DEFS[i]["mag_size"] or self.INFINITE_AMMO)
+                self._mag[i] = max(0, min(int(mag[i]), cap))
+            except (TypeError, ValueError):
+                continue
+        for i in range(min(len(reserve), len(self._reserve))):
+            try:
+                self._reserve[i] = max(0, min(int(reserve[i]), int(WEAPON_DEFS[i]["max_ammo"])))
+            except (TypeError, ValueError):
+                continue
 
     def mag_ammo_for_slot(self, slot: int) -> int:
         return self._mag[slot]
@@ -491,7 +523,7 @@ class WeaponState:
             dy = e_y - proj_y
             dist_to_ray = math.hypot(dx, dy)
             # Entity radius ~0.3 (same as player)
-            if dist_to_ray < 0.4 and t < closest_t:
+            if dist_to_ray < config.WEAPON_HIT_RADIUS and t < closest_t:
                 closest_t = t
                 closest = {
                     "entity_id": int(e_id),

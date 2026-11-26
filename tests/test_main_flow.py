@@ -17,7 +17,7 @@ os.environ["BLACKSITE_DATA_DIR"] = _TMP
 import pygame  # noqa: E402
 
 import main  # noqa: E402
-from game.enemies import Enemy, EnemyType  # noqa: E402
+from game.enemies import AIState, Enemy, EnemyType  # noqa: E402
 
 
 def tearDownModule() -> None:
@@ -126,7 +126,7 @@ class MainFlowTests(unittest.TestCase):
         self.assertEqual(len(enemies), base + 2)
         self.assertEqual(enemies[-2].etype, EnemyType.GUARD)
         self.assertEqual(enemies[-1].etype, EnemyType.HEAVY)
-        self.assertEqual(enemies[-1].state, main.AIState.DEAD)
+        self.assertEqual(enemies[-1].state, AIState.DEAD)
 
 
 if __name__ == "__main__":

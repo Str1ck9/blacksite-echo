@@ -27,7 +27,7 @@ def _make_world() -> list[list[int]]:
 
 def _open_door(world: list[list[int]]) -> Door:
     door = Door(x=2, y=2, state=DoorState.OPEN, auto_close_delay=5.0)
-    door._update_map(world, remove=True)
+    door.apply_to_map(world)
     return door
 
 
