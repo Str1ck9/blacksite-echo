@@ -22,7 +22,7 @@ import os
 import random
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any
@@ -116,16 +116,34 @@ C_HUD = (140, 180, 200)
 
 # ── Save file location ─────────────────────────────────────
 
-def _save_path() -> Path:
-    """Cross-platform save location."""
-    if sys.platform == "darwin":
+_DATA_DIR_CACHE: dict[str, Path] = {}
+
+
+def _resolve_data_dir() -> Path:
+    """Resolve (and create) the data directory once; cached per env override."""
+    override = os.environ.get("BLACKSITE_DATA_DIR", "")
+    cached = _DATA_DIR_CACHE.get(override)
+    if cached is not None:
+        return cached
+    if override:
+        base = Path(override).expanduser()
+    elif sys.platform == "darwin":
         base = Path.home() / "Library" / "Application Support" / "blacksite-echo"
     elif sys.platform.startswith("win"):
         base = Path(os.environ.get("APPDATA", Path.home())) / "blacksite-echo"
     else:
         base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "blacksite-echo"
-    base.mkdir(parents=True, exist_ok=True)
-    return base / "save.json"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        print(f"[Save] Cannot create data dir {base}: {e}")
+    _DATA_DIR_CACHE[override] = base
+    return base
+
+
+def _save_path() -> Path:
+    """Cross-platform save location (honours BLACKSITE_DATA_DIR)."""
+    return _resolve_data_dir() / "save.json"
 
 
 def _settings_path() -> Path:
@@ -301,7 +319,7 @@ def load_level() -> MapData:
     """Load level1 from disk if present, otherwise use fallback."""
     path = _find_level_file()
     if path is None:
-        print(f"[Level] No level1.json found — using fallback map.")
+        print("[Level] No level1.json found — using fallback map.")
         return _build_fallback_map()
     try:
         print(f"[Level] Loading {path}")
@@ -444,7 +462,8 @@ def save_game(
             "reserve": [weapons.reserve_ammo_for_slot(i) for i in range(len(WEAPON_DEFS))],
         },
         "enemies": [
-            {"x": e.x, "y": e.y, "health": e.health, "state": e.state.name}
+            {"etype": e.etype.name, "x": e.x, "y": e.y,
+             "health": e.health, "state": e.state.name}
             for e in enemies.all_enemies
         ],
         "interactables": interactables.serialize_state(),
@@ -463,10 +482,20 @@ def load_save() -> dict[str, Any] | None:
     if not has_save():
         return None
     try:
-        return json.loads(_save_path().read_text())
-    except (OSError, json.JSONDecodeError) as e:
+        data = json.loads(_save_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
         print(f"[Save] Load failed: {e}")
         return None
+    if not isinstance(data, dict):
+        print("[Save] Load failed: top-level value is not an object")
+        return None
+    if data.get("version") != 1:
+        print(f"[Save] Unsupported save version: {data.get('version')!r}")
+        return None
+    for key in ("player", "weapons"):
+        if not isinstance(data.get(key), dict):
+            data.pop(key, None)  # treat as missing
+    return data
 
 
 def apply_save(
@@ -478,7 +507,9 @@ def apply_save(
     interactables: InteractableManager | None = None,
     world_map: list[list[int]] | None = None,
 ) -> tuple[set[int], dict[str, Any]]:
-    p = save.get("player", {})
+    p = save.get("player")
+    if not isinstance(p, dict):
+        p = {}
     if interactables is not None and world_map is not None:
         saved_objects = save.get("interactables", {})
         if isinstance(saved_objects, dict):
@@ -502,7 +533,9 @@ def apply_save(
     inventory = p.get("inventory", [])
     player._inventory = [str(item) for item in inventory] if isinstance(inventory, list) else []
 
-    w = save.get("weapons", {})
+    w = save.get("weapons")
+    if not isinstance(w, dict):
+        w = {}
     try:
         current = int(w.get("current", weapons.current_index))
     except (TypeError, ValueError):
@@ -527,6 +560,21 @@ def apply_save(
 
     saved_enemies = save.get("enemies", [])
     if isinstance(saved_enemies, list):
+        # Recreate trigger-spawned enemies that exist in the save but not in
+        # the freshly built level.
+        for entry in saved_enemies[len(enemies.all_enemies):]:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                kind = EnemyType[str(entry.get("etype", "")).upper()]
+            except KeyError:
+                continue
+            ex = finite(entry.get("x"), math.nan)
+            ey = finite(entry.get("y"), math.nan)
+            if math.isnan(ex) or math.isnan(ey):
+                continue
+            enemies.add_enemy(Enemy(etype=kind, x=ex, y=ey,
+                                    patrol_waypoints=[(ex, ey)]))
         for i, enemy in enumerate(enemies.all_enemies):
             if i >= len(saved_enemies) or not isinstance(saved_enemies[i], dict):
                 continue
@@ -612,6 +660,8 @@ class Game:
         self.menu_options: list[str] = []
         self.settings_index: int = 0
         self._pending_load: bool = False
+        self._confirm_overwrite: bool = False
+        self._settings_return_state: GameState = GameState.MAIN_MENU
 
         # Playing state (created on New/Continue Game)
         self.level: MapData | None = None
@@ -763,13 +813,20 @@ class Game:
         if save is None:
             return
         self._start_new_game()
+        assert self.player and self.weapons and self.enemies and self.level
+        try:
+            self.triggers_fired, saved_stats = apply_save(
+                save, self.player, self.weapons, self.enemies, self.level.triggers,
+                self.interactables, self.world_map,
+            )
+        except Exception as e:  # corrupt/hand-edited save must not crash
+            print(f"[Save] apply failed: {e!r}")
+            self._clear_session()
+            self.state = GameState.MAIN_MENU
+            self._show_message("SAVE FILE CORRUPT - cannot continue", 4.0)
+            return
         # Skip the intro cutscene
         self.state = GameState.PLAYING
-        assert self.player and self.weapons and self.enemies and self.level
-        self.triggers_fired, saved_stats = apply_save(
-            save, self.player, self.weapons, self.enemies, self.level.triggers,
-            self.interactables, self.world_map,
-        )
         # Merge stats
         for k, v in saved_stats.items():
             self.stats[k] = v
@@ -779,6 +836,23 @@ class Game:
             self.game_time = 0.0
         self.stats["start_time"] = time.time() - self.game_time
         self._grab_mouse(True)
+
+    def _clear_session(self) -> None:
+        """Drop all per-run objects so stale state can't leak into menus."""
+        self.player = None
+        self.weapons = None
+        self.enemies = None
+        self.interactables = None
+        self.level = None
+        self.world_map = []
+        self.triggers_fired = set()
+        self.show_map = False
+
+    def _return_to_main_menu(self) -> None:
+        self._clear_session()
+        self.state = GameState.MAIN_MENU
+        self.menu_index = 0
+        self._confirm_overwrite = False
 
     def _checkpoint(self, tag: str) -> None:
         if not (self.player and self.weapons and self.enemies and
@@ -847,9 +921,13 @@ class Game:
 
         # Global quits from menus
         if st == GameState.MAIN_MENU:
-            self._menu_keydown(k)
-            if k == pygame.K_ESCAPE:
-                return False
+            if k == pygame.K_ESCAPE and self._confirm_overwrite:
+                self._confirm_overwrite = False
+                self.menu_index = 0
+            else:
+                self._menu_keydown(k)
+                if k == pygame.K_ESCAPE:
+                    return False
         elif st == GameState.SETTINGS:
             self._settings_keydown(k)
         elif st == GameState.PLAYING:
@@ -864,8 +942,8 @@ class Game:
             elif k == self.k_map:
                 self.show_map = not self.show_map
             elif k == self.k_reload and self.weapons:
-                self.weapons.reload()
-                self._sfx("reload")
+                if self.weapons.reload():
+                    self._sfx("reload")
             elif pygame.K_1 <= k <= pygame.K_4 and self.weapons:
                 slot = k - pygame.K_1
                 if self.weapons.switch_weapon(slot):
@@ -874,14 +952,9 @@ class Game:
                 self._try_interact()
         elif st == GameState.PAUSED:
             self._pause_keydown(k)
-        elif st == GameState.GAME_OVER:
+        elif st in (GameState.GAME_OVER, GameState.LEVEL_COMPLETE):
             if k in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
-                self.state = GameState.MAIN_MENU
-                self.menu_index = 0
-        elif st == GameState.LEVEL_COMPLETE:
-            if k in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
-                self.state = GameState.MAIN_MENU
-                self.menu_index = 0
+                self._return_to_main_menu()
         elif st == GameState.CUTSCENE:
             if k in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE, pygame.K_ESCAPE):
                 self._begin_transition(1.0, lambda: self._enter_playing())
@@ -918,10 +991,15 @@ class Game:
         weapon = self.weapons.current_weapon
         # Sound
         sound_map = {"pistol": "pistol_shot", "shotgun": "shotgun_shot",
-                     "smg": "smg_shot", "wrench": "footstep"}
-        self._sfx(sound_map.get(weapon["id"], "pistol_shot"))
-        self.muzzle_flash_time = 0.06
-        self._add_shake(0.15, 4.0)
+                     "smg": "smg_shot"}
+        melee = bool(weapon.get("melee"))
+        if melee:
+            self._sfx("menu_click")
+            self._add_shake(0.08, 1.5)
+        else:
+            self._sfx(sound_map.get(weapon["id"], "pistol_shot"))
+            self.muzzle_flash_time = 0.06
+            self._add_shake(0.15, 4.0)
 
         # Push noise for enemy AI
         noise_r = self.weapons.get_noise_radius()
@@ -930,16 +1008,16 @@ class Game:
 
         # Resolve hits
         for hit in hits:
-            # Screen-space blood particle placeholder for feedback
+            # Screen-space feedback placeholder at the crosshair
             cx = config.SCREEN_WIDTH // 2
             cy = config.SCREEN_HEIGHT // 2
-            self.particles.emit(cx, cy, count=4, color=(220, 40, 40),
-                                speed=180.0, life=0.4, size=3)
             if hit.entity_id is None:
                 # Spark on wall
                 self.particles.emit(cx, cy, count=3, color=(240, 210, 120),
                                     speed=120.0, life=0.3, size=2)
                 continue
+            self.particles.emit(cx, cy, count=4, color=(220, 40, 40),
+                                speed=180.0, life=0.4, size=3)
             killed, kind = self.enemies.hit_enemy(
                 hit.hit_x,
                 hit.hit_y,
@@ -965,7 +1043,7 @@ class Game:
         if obj is None:
             return
         msg = self.interactables.interact(self.player, obj, self.world_map)
-        if msg:
+        if msg and not isinstance(obj, AmmoPickup):
             self._show_message(msg)
         # Handle side effects
         if isinstance(obj, Terminal):
@@ -981,17 +1059,44 @@ class Game:
                 self.stats["items_collected"] += 1
                 self._sfx("pickup")
         elif isinstance(obj, AmmoPickup) and self.weapons:
-            slot = obj.weapon_slot if obj.weapon_slot is not None else self.weapons.current_index
-            added = self.weapons.add_ammo(int(slot), obj.rounds)
+            slot = self._pick_ammo_slot(obj)
+            added = self.weapons.add_ammo(slot, obj.rounds) if slot is not None else 0
             if added > 0:
+                obj.collected = True
+                name = WEAPON_DEFS[slot].get("name", WEAPON_DEFS[slot]["id"])
+                self._show_message(f"AMMO +{added} ({name})")
                 self.stats["items_collected"] += 1
                 self._sfx("pickup_ammo")
             else:
-                obj.collected = False
+                self._show_message("AMMO FULL")
         elif isinstance(obj, HealthStation):
             self._sfx("health_station")
         elif isinstance(obj, Door):
             self._sfx("door")
+
+    def _pick_ammo_slot(self, obj: AmmoPickup) -> int | None:
+        """Choose which weapon an ammo box feeds, or None if nothing has room."""
+        weapons = self.weapons
+        if weapons is None:
+            return None
+
+        def has_room(slot: int) -> bool:
+            wdef = WEAPON_DEFS[slot]
+            return (wdef["mag_size"] > 0
+                    and weapons.reserve_ammo_for_slot(slot) < wdef["max_ammo"])
+
+        if obj.weapon_slot is not None:
+            try:
+                return int(obj.weapon_slot)
+            except (TypeError, ValueError):
+                return None
+        current = weapons.current_index
+        if has_room(current):
+            return current
+        for slot in sorted(weapons.unlocked_slots):
+            if 0 <= slot < len(WEAPON_DEFS) and has_room(slot):
+                return slot
+        return None
 
     # ─── Menu key handlers ─────────────────────────────
 
@@ -1008,6 +1113,8 @@ class Game:
             self._main_menu_activate(options[self.menu_index])
 
     def _main_menu_options(self) -> list[str]:
+        if self._confirm_overwrite:
+            return ["Overwrite save? Yes", "Overwrite save? No"]
         opts = ["New Game"]
         if has_save():
             opts.append("Continue")
@@ -1015,11 +1122,22 @@ class Game:
         return opts
 
     def _main_menu_activate(self, label: str) -> None:
-        if label == "New Game":
+        if label == "Overwrite save? Yes":
+            self._confirm_overwrite = False
             self._start_new_game()
+        elif label == "Overwrite save? No":
+            self._confirm_overwrite = False
+            self.menu_index = 0
+        elif label == "New Game":
+            if has_save():
+                self._confirm_overwrite = True
+                self.menu_index = 1  # default to "No"
+            else:
+                self._start_new_game()
         elif label == "Continue":
             self._continue_game()
         elif label == "Settings":
+            self._settings_return_state = GameState.MAIN_MENU
             self.state = GameState.SETTINGS
             self.settings_index = 0
         elif label == "Quit":
@@ -1040,13 +1158,13 @@ class Game:
                 self.state = GameState.PLAYING
                 self._grab_mouse(True)
             elif choice == "Settings":
+                self._settings_return_state = GameState.PAUSED
                 self.state = GameState.SETTINGS
                 self.settings_index = 0
             elif choice == "Save":
                 self._checkpoint("Manual Save")
             elif choice == "Quit to Menu":
-                self.state = GameState.MAIN_MENU
-                self.menu_index = 0
+                self._return_to_main_menu()
 
     def _settings_keydown(self, k: int) -> None:
         items = ["Mouse Sensitivity", "Master Volume", "SFX Volume",
@@ -1062,17 +1180,21 @@ class Game:
         elif k in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
             item = items[self.settings_index]
             if item == "Back":
-                # Return to whoever spawned us (menu or pause)
-                if self.player is None:
-                    self.state = GameState.MAIN_MENU
-                else:
-                    self.state = GameState.PAUSED
-                    self.menu_options = ["Resume", "Settings", "Save", "Quit to Menu"]
-                    self.menu_index = 0
+                self._leave_settings()
             elif item == "Fullscreen":
                 self._adjust_setting("Fullscreen", 0)
         elif k == pygame.K_ESCAPE:
-            self.state = GameState.MAIN_MENU if self.player is None else GameState.PAUSED
+            self._leave_settings()
+
+    def _leave_settings(self) -> None:
+        """Return to whichever state opened Settings."""
+        if self._settings_return_state is GameState.PAUSED and self.player is not None:
+            self.state = GameState.PAUSED
+            self.menu_options = ["Resume", "Settings", "Save", "Quit to Menu"]
+            self.menu_index = 0
+        else:
+            self.state = GameState.MAIN_MENU
+            self.menu_index = 0
 
     def _adjust_setting(self, item: str, delta: float) -> None:
         s = self.settings
@@ -1274,7 +1396,9 @@ class Game:
                         self.hit_indicator_time = 1.2
 
         # Interactables
-        self.interactables.update_all(dt, self.world_map)
+        occupants = [(self.player.x, self.player.y)]
+        occupants.extend((e.x, e.y) for e in self.enemies.alive_enemies)
+        self.interactables.update_all(dt, self.world_map, occupants)
 
         # Triggers
         for i, trigger in enumerate(self.level.triggers):

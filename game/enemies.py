@@ -75,6 +75,7 @@ class Enemy:
     patrol_waypoints: list[tuple[float, float]] = field(default_factory=list)
     _patrol_idx: int = 0
     _alert_target: tuple[float, float] = field(default=(0, 0))
+    _alert_timer: float = 0.0
     _search_timer: float = 0.0
     _attack_cooldown: float = 0.0
     _idle_timer: float = 0.0
@@ -148,6 +149,8 @@ class Enemy:
         # Timers
         if self._idle_timer > 0:
             self._idle_timer -= dt
+        if self._alert_timer > 0:
+            self._alert_timer -= dt
         if self._search_timer > 0:
             self._search_timer -= dt
         if self._attack_cooldown > 0:
@@ -167,7 +170,6 @@ class Enemy:
         heard_noise = self._check_noises(noises)
 
         # State transitions
-        prev_state = self.state
         self._update_state(dist_to_player, can_see, heard_noise)
 
         # Act
@@ -263,10 +265,23 @@ class Enemy:
         if heard_noise and can_react:
             self.state = AIState.ALERT
             self._alert_target = heard_noise
+            self._alert_timer = float(config.AI_ALERT_FADE)
+            return
+
+        # Investigating a noise: keep going until the timer expires or we arrive
+        if self.state == AIState.ALERT:
+            tx, ty = self._alert_target
+            arrived = math.hypot(tx - self.x, ty - self.y) < 0.5
+            if self._alert_timer > 0 and not arrived:
+                return
+            if self._last_known_player is None:
+                self._last_known_player = (tx, ty)
+            self.state = AIState.SEARCH
+            self._search_timer = float(config.AI_SEARCH_TIME)
             return
 
         # Was chasing and lost player
-        if self.state in (AIState.CHASE, AIState.ATTACK, AIState.ALERT):
+        if self.state in (AIState.CHASE, AIState.ATTACK):
             if self._last_known_player:
                 self.state = AIState.SEARCH
                 self._search_timer = float(config.AI_SEARCH_TIME)
@@ -462,6 +477,7 @@ class EnemyManager:
         for enemy in self._enemies:
             if enemy.state != AIState.DEAD:
                 enemy.state = AIState.ALERT
+                enemy._alert_timer = float(config.AI_ALERT_FADE)
                 if player_x is not None and player_y is not None:
                     enemy._alert_target = (player_x, player_y)
                     enemy._last_known_player = (player_x, player_y)

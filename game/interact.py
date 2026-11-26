@@ -16,7 +16,8 @@ from __future__ import annotations
 import enum
 import math
 from dataclasses import dataclass, field
-from typing import Any, Callable, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 import config
 from game.physics import check_collision, raycast_hit
@@ -32,6 +33,7 @@ class InteractableType(enum.Enum):
     HEALTH_STATION = "health_station"
     VENT = "vent"
     ALARM_PANEL = "alarm_panel"
+    AMMO_PICKUP = "ammo_pickup"
 
 
 class DoorState(enum.Enum):
@@ -257,6 +259,8 @@ class Door(Interactable):
             return "DOOR LOCKED — requires access"
 
         if self.state == DoorState.OPEN:
+            if self._occupied_by([(player.x, player.y)]):
+                return "DOOR BLOCKED"
             self.state = DoorState.CLOSED
             self._update_map(world_map, remove=False)
             return "DOOR CLOSED"
@@ -267,11 +271,30 @@ class Door(Interactable):
         self._update_map(world_map, remove=True)
         return "DOOR OPENED"
 
-    def update(self, dt: float, world_map: list[list[int]]) -> None:
-        """Auto-close the door after the delay."""
+    def _occupied_by(self, occupants: Sequence[tuple[float, float]]) -> bool:
+        """True if any occupant circle (PLAYER_RADIUS) overlaps this door's cell."""
+        min_x, min_y = float(int(self.x)), float(int(self.y))
+        radius_sq = config.PLAYER_RADIUS * config.PLAYER_RADIUS
+        for ox, oy in occupants:
+            nearest_x = min(max(ox, min_x), min_x + 1.0)
+            nearest_y = min(max(oy, min_y), min_y + 1.0)
+            if (ox - nearest_x) ** 2 + (oy - nearest_y) ** 2 < radius_sq:
+                return True
+        return False
+
+    def update(
+        self,
+        dt: float,
+        world_map: list[list[int]],
+        occupants: Sequence[tuple[float, float]] | None = None,
+    ) -> None:
+        """Auto-close the door after the delay unless someone is standing in it."""
         if self.state == DoorState.OPEN and self.auto_close_delay > 0:
             self._opened_elapsed += max(0.0, dt)
             if self._opened_elapsed >= self.auto_close_delay:
+                if occupants and self._occupied_by(occupants):
+                    self._opened_elapsed = 0.0
+                    return
                 self.state = DoorState.CLOSED
                 self._update_map(world_map, remove=False)
 
@@ -358,16 +381,14 @@ class AmmoPickup(Interactable):
     collected: bool = False
 
     def __post_init__(self) -> None:
-        self._type = InteractableType.WEAPON_PICKUP
+        self._type = InteractableType.AMMO_PICKUP
 
     def get_interact_prompt(self) -> str:
         return "" if self.collected else "[E] Pick up Ammo"
 
     def interact(self, player: Any) -> str | None:
-        if self.collected:
-            return None
-        self.collected = True
-        return f"AMMO acquired (+{self.rounds})"
+        """No-op: the caller applies the ammo, then sets ``collected`` itself."""
+        return None
 
 
 @dataclass
@@ -637,8 +658,7 @@ class InteractableManager:
         Returns a message string for the HUD (or None if no message).
         """
         if isinstance(obj, Terminal):
-            screen = obj.interact()
-            # Screen is stored for HUD to read; return a brief prompt
+            obj.interact()  # screen data is read from the terminal by the HUD
             return "TERMINAL — press E to exit"
         elif isinstance(obj, Door):
             return obj.interact(player, world_map)
@@ -654,10 +674,15 @@ class InteractableManager:
             return obj.interact()
         return None
 
-    def update_all(self, dt: float, world_map: list[list[int]]) -> None:
+    def update_all(
+        self,
+        dt: float,
+        world_map: list[list[int]],
+        occupants: Sequence[tuple[float, float]] | None = None,
+    ) -> None:
         """Update all interactable objects (doors auto-close, etc.)."""
         for door in self._doors.values():
-            door.update(dt, world_map)
+            door.update(dt, world_map, occupants)
         for terminal in self._terminals.values():
             if terminal.term_screen.is_open:
                 terminal.term_screen.update(dt)

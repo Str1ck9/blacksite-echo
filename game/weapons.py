@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Sequence
 
 import config
@@ -208,7 +208,7 @@ class WeaponState:
                 self._shells_in_chamber.append(0)
 
         # Timers
-        self._cooldown: float = 0.0          # fire cooldown remaining
+        self._cooldowns: list[float] = [0.0] * len(WEAPON_DEFS)  # per-slot fire cooldown
         self._reload_timer: float = 0.0       # reload timer remaining
         self._switch_timer: float = 0.0       # weapon switch cooldown
         self._firing: bool = False            # trigger held (for auto weapons)
@@ -241,7 +241,7 @@ class WeaponState:
 
     @property
     def cooldown(self) -> float:
-        return self._cooldown
+        return self._cooldowns[self._current]
 
     @property
     def reloading(self) -> bool:
@@ -295,8 +295,9 @@ class WeaponState:
 
     def update(self, dt: float) -> None:
         """Advance all timers by *dt* seconds."""
-        if self._cooldown > 0:
-            self._cooldown = max(0.0, self._cooldown - dt)
+        for i, cd in enumerate(self._cooldowns):
+            if cd > 0:
+                self._cooldowns[i] = max(0.0, cd - dt)
 
         if self._switch_timer > 0:
             self._switch_timer = max(0.0, self._switch_timer - dt)
@@ -336,7 +337,7 @@ class WeaponState:
         self._last_fire_accepted = False
 
         # Can't fire while reloading, switching, or on cooldown
-        if self._reloading or self._switch_timer > 0 or self._cooldown > 0:
+        if self._reloading or self._switch_timer > 0 or self._cooldowns[self._current] > 0:
             return []
 
         # Check ammo (melee always has ammo)
@@ -350,7 +351,7 @@ class WeaponState:
             self._mag[self._current] -= 1
 
         # Set cooldown
-        self._cooldown = w["fire_rate"]
+        self._cooldowns[self._current] = w["fire_rate"]
         self._last_fire_accepted = True
 
         # Determine how many pellets to fire
@@ -498,19 +499,19 @@ class WeaponState:
 
     # ── reload ─────────────────────────────────────────────
 
-    def reload(self) -> None:
-        """Start reloading the current weapon if possible."""
+    def reload(self) -> bool:
+        """Start reloading the current weapon. Returns True only if a reload began."""
         w = self.current_weapon
         slot = self._current
 
         # Melee or full magazine → no reload
         if w["mag_size"] == 0 or self._mag[slot] >= w["mag_size"]:
-            return
+            return False
         if self._reserve[slot] <= 0:
-            return
+            return False
         # Already reloading
         if self._reloading:
-            return
+            return False
 
         self._reloading = True
         self._shotgun_shell_count = 0
@@ -520,10 +521,8 @@ class WeaponState:
             self._reload_timer = w["reload_time"]
         else:
             # Other weapons: full reload
-            needed = w["mag_size"] - self._mag[slot]
-            available = min(needed, self._reserve[slot])
-            # Set timer for full reload
             self._reload_timer = w["reload_time"]
+        return True
 
     def _finish_reload(self) -> None:
         """Complete the current reload cycle."""
@@ -575,7 +574,6 @@ class WeaponState:
 
         self._current = index
         self._switch_timer = self.SWITCH_COOLDOWN
-        self._cooldown = 0.0  # reset fire cooldown on switch
         return True
 
     # ── add / remove ammo (pickups) ─────────────────────────
