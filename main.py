@@ -190,6 +190,7 @@ class Game:
         self.k_pause = _resolve_key(config.KEY_PAUSE, pygame.K_ESCAPE)
         self.k_map = _resolve_key(config.KEY_MAP, pygame.K_m)
         self.k_reload = _resolve_key(config.KEY_RELOAD, pygame.K_r)
+        self.k_fire = _resolve_key(config.KEY_FIRE, pygame.K_SPACE)
         self.k_interact = _resolve_key(config.KEY_INTERACT, pygame.K_e)
         self.k_weapons = [
             _resolve_key(getattr(config, f"KEY_WEAPON_{i}", str(i)), getattr(pygame, f"K_{i}"))
@@ -322,6 +323,11 @@ class Game:
             "You are the last operative in range.",
             "",
             "Get in. Find the source. Extract.",
+            "",
+            "CONTROLS",
+            "WASD move   Mouse look   SPACE / Left-click fire",
+            "R reload   1-4 weapons   E use   Shift sprint   Ctrl crouch",
+            "M map   Tab free mouse   Esc pause",
             "",
             "Press ENTER to begin.",
         ]
@@ -500,6 +506,8 @@ class Game:
                 self._grab_mouse(not self.mouse_grabbed)
             elif k == self.k_map:
                 self.show_map = not self.show_map
+            elif k == self.k_fire:
+                self._fire()
             elif k == self.k_reload and self.weapons:
                 if self.weapons.reload():
                     self._sfx("reload")
@@ -1023,8 +1031,8 @@ class Game:
         # Player movement & camera
         self.player.update(dt, keys, mouse_rel, self.world_map)
 
-        # Auto-fire for SMG when holding LMB
-        if self.mouse_grabbed and pygame.mouse.get_pressed(3)[0]:
+        # Auto-fire for SMG when holding LMB or the fire key
+        if (self.mouse_grabbed and pygame.mouse.get_pressed(3)[0]) or keys[self.k_fire]:
             weapon = self.weapons.current_weapon
             if weapon.get("auto"):
                 self._fire()

@@ -165,6 +165,7 @@ KEY_WEAPON_2 = "2"
 KEY_WEAPON_3 = "3"
 KEY_WEAPON_4 = "4"
 KEY_RELOAD = "r"
+KEY_FIRE = "space"            # fire (left mouse button also fires)
 KEY_PAUSE = "escape"
 KEY_MAP = "m"                 # toggle minimap
 KEY_MOUSE_RELEASE = "tab"     # release/grab the mouse (was conflicting with KEY_MAP)
