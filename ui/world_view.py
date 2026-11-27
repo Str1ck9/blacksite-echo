@@ -176,9 +176,15 @@ def draw_weapon(g: Game) -> None:
     if g.weapons is None or g.player is None:
         return
     weapon = g.weapons.current_weapon
-    surf = assets.weapon_surface(str(weapon.get("id", "")))
+    wid = str(weapon.get("id", ""))
+    # Swap to the art's own firing frame (with baked-in flash) while it is up.
+    fire_surf = assets.weapon_surface(f"{wid}_fire") if g.muzzle_flash_time > 0 else None
+    if wid == "wrench" and g.weapons.pitch_bump > 0:
+        fire_surf = assets.weapon_surface(f"{wid}_fire")
+    surf = fire_surf or assets.weapon_surface(wid)
     if surf is None:
         return
+    frame_key = "fire" if fire_surf is not None else "idle"
 
     # Scale the 128px viewmodel up so it reads at screen scale.
     scale = config.SCREEN_HEIGHT / 320.0
@@ -186,7 +192,7 @@ def draw_weapon(g: Game) -> None:
     sh = int(surf.get_height() * scale)
     # Nearest-neighbour keeps the pixel art crisp; cached per weapon.
     scaled = g.ui.cached(
-        ("vm", str(weapon.get("id", "")), sw, sh),
+        ("vm", wid, frame_key, sw, sh),
         lambda: pygame.transform.scale(surf, (sw, sh)))
 
     cam = g.player.camera
@@ -201,11 +207,11 @@ def draw_weapon(g: Game) -> None:
         kick += 40.0
 
     base_x = (config.SCREEN_WIDTH - sw) // 2 + int(bob_x)
-    base_y = config.SCREEN_HEIGHT - sh + int(bob_y) + int(kick) + 20
+    base_y = config.SCREEN_HEIGHT - sh + int(bob_y) + int(kick) + 4
     g.screen.blit(scaled, (base_x, base_y))
 
     # Localized muzzle flash sprite at the barrel tip.
-    if g.muzzle_flash_time > 0:
+    if g.muzzle_flash_time > 0 and fire_surf is None:
         flash = assets.muzzle_surface()
         if flash is not None:
             fscale = min(1.0, g.muzzle_flash_time / config.MUZZLE_FLASH_TIME)
