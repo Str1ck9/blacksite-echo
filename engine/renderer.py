@@ -26,7 +26,7 @@ import pygame
 
 import config
 from engine import textures as texmod
-from engine.camera import Camera
+from engine.camera import Camera, projection_focal
 
 # ── Placeholder map (used by the test harness) ────────────
 MAP: list[list[int]] = [
@@ -69,6 +69,9 @@ class Renderer:
         self.width = max(1, self.screen_width // self.render_scale)
         self.height = max(1, self.screen_height // self.render_scale)
         self.half_h = self.height // 2
+        # Projection focal length in internal pixels: (w/2) / tan(fov/2).
+        # Walls, floor fog and sprites must all share this scale.
+        self.focal = projection_focal(self.width)
         self.floor_color = np.array(floor_color, dtype=np.uint8)
         self.ceiling_color = np.array(ceiling_color, dtype=np.uint8)
         self.fog_color = np.array(config.FOG_COLOR, dtype=np.float32)
@@ -163,7 +166,8 @@ class Renderer:
         h = self.height
         rows = np.arange(h, dtype=np.float32) + 0.5
         offset = np.abs(rows - float(horizon))
-        dist = (h / 2.0) / np.maximum(offset, 1e-3)
+        # Floor/ceiling row distance for an eye height of half a wall.
+        dist = (self.focal * 0.5 * float(config.WALL_WORLD_HEIGHT)) / np.maximum(offset, 1e-3)
         f = self._fog_factor(dist)[:, None]
         base = np.where(
             (np.arange(h) >= horizon)[:, None],
@@ -301,7 +305,7 @@ class Renderer:
 
         self.zbuffer[:] = perp
 
-        slice_h = (float(config.WALL_WORLD_HEIGHT) / perp) * (h / 2.0)
+        slice_h = (float(config.WALL_WORLD_HEIGHT) / perp) * self.focal
         slice_h_i = slice_h.astype(np.int32)
         centre = half_h + shift
         draw_start = np.clip(centre - slice_h_i // 2, 0, h)

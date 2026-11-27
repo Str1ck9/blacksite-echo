@@ -22,7 +22,7 @@ import numpy as np
 
 import config
 from engine import assets
-from engine.camera import Camera
+from engine.camera import Camera, projection_focal
 
 # Placeholder colors for sprite types without a texture.
 SPRITE_COLORS: dict[str, tuple[int, int, int]] = {
@@ -89,6 +89,7 @@ def draw_sprites(
     transform_x = inv_det * (dy * sx - dx * sy)
     transform_y = inv_det * (-ply * sx + plx * sy)
 
+    focal = projection_focal(W)
     fog_start = float(config.FOG_START)
     fog_full = float(config.FOG_FULL)
     fog_col = np.array(config.FOG_COLOR, dtype=np.float32)
@@ -101,7 +102,7 @@ def draw_sprites(
         sprite = sprites[idx]
 
         screen_x = int((W / 2) * (1.0 + transform_x[idx] / depth))
-        full_wall_h = (H / 2.0) / depth                 # px for one world unit
+        full_wall_h = focal / depth                     # px for one world unit
         sprite_h = abs(int(full_wall_h * sprite.scale))
         sprite_w = sprite_h
         if sprite_h <= 0 or sprite_w <= 0:

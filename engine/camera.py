@@ -85,3 +85,14 @@ class Camera:
         plane_len = math.tan(self.half_fov_rad)
         self.plane_x = -self.dir_y * plane_len
         self.plane_y = self.dir_x * plane_len
+
+
+def projection_focal(width_px: int, fov_deg: float | None = None) -> float:
+    """Focal length in pixels for a horizontal FOV: (width/2) / tan(fov/2).
+
+    One world unit at depth d spans ``focal / d`` pixels vertically, which
+    keeps walls, floors and sprites in correct proportion to the FOV.
+    """
+    fov = float(config.FOV if fov_deg is None else fov_deg)
+    return (width_px / 2.0) / math.tan(math.radians(fov) / 2.0)
+
